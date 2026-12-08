@@ -11,8 +11,12 @@ static NSString *const kRootCoreUI = @"/Library/Lioness/ml-root/System/Library/P
 static const char *const kCoreUIMD5 = "321891e887e4c674a4d1667fad9427f8";   // as in LionessSetup.sh
 static NSString *const kApplePage = @"https://support.apple.com/en-us/106387";
 
+// Files from an earlier Lioness have the right CoreUI but not the menu bar artwork, which only Apple's image has.
+static BOOL ExistingRootHasMenuArtwork(void) {
+    return [NSFileManager.defaultManager fileExistsAtPath:@"/Library/Lioness/ml-root/.lioness-menu-extras-complete"];
+}
+
 static BOOL ExistingRootIsGood(void) {
-    if (![NSFileManager.defaultManager fileExistsAtPath:@"/Library/Lioness/ml-root/.lioness-menu-extras-complete"]) return NO;
     NSData *data = [NSData dataWithContentsOfFile:kRootCoreUI options:NSDataReadingMappedIfSafe error:nil];
     if (!data) return NO;
     unsigned char digest[CC_MD5_DIGEST_LENGTH];
@@ -66,11 +70,18 @@ static NSTextField *Text(NSString *string, NSRect frame, CGFloat size, NSColor *
     CGFloat y = 232;
     if (ExistingRootIsGood()) {
         _keep = [self radio:@"Keep the Mountain Lion files already installed" y:y];
-        [_view addSubview:Text(@"Found from an earlier install. Nothing to download or unpack.", NSMakeRect(34, y - 18, 366, 16), 11, secondary)];
-        y -= 44;
+        if (ExistingRootHasMenuArtwork()) {
+            [_view addSubview:Text(@"Found from an earlier install. Nothing to download or unpack.", NSMakeRect(34, y - 18, 366, 16), 11, secondary)];
+            y -= 44;
+        } else {   // shown, but off, so that it is clear why the image is needed again
+            _keep.enabled = NO;
+            [_view addSubview:Text(@"Found from an earlier install, but this version adds Mountain Lion's menu bar icons, which only Apple's image has. They are refreshed once; later updates can keep them.",
+                                   NSMakeRect(34, y - 44, 366, 42), 11, secondary)];
+            y -= 70;
+        }
     }
     _download = [self radio:@"Download the official image from Apple" y:y];
-    [_view addSubview:Text(@"4.4 GB from Apple's server, and 11 GB free while it is unpacked. It continues in the background after Installer finishes, and you are told when it is ready.",
+    [_view addSubview:Text(@"4.4 GB from Apple's server, and 11 GB free while it is unpacked. Installer shows its progress after installing; if you quit, it carries on and tells you when it is ready.",
                            NSMakeRect(34, y - 44, 366, 42), 11, secondary)];
     NSButton *link = [NSButton buttonWithTitle:@"Apple's download page" target:self action:@selector(openApple:)];
     link.bordered = NO;
@@ -87,7 +98,7 @@ static NSTextField *Text(NSString *string, NSRect frame, CGFloat size, NSColor *
     _picked = Text(@"", NSMakeRect(126, y - 46, 274, 16), 11, secondary);
     _picked.lineBreakMode = NSLineBreakByTruncatingMiddle;
     [_view addSubview:_picked];
-    (_keep ?: _download).state = NSControlStateValueOn;
+    (_keep.enabled ? _keep : _download).state = NSControlStateValueOn;
     [self update];
     return _view;
 }

@@ -23,12 +23,17 @@ COREUI=System/Library/PrivateFrameworks/CoreUI.framework/Versions/A/CoreUI
 WORK=${LIONESS_WORK:-$HOME_DIR/setup-work}
 ROOT_DIR=$HOME_DIR/ml-root
 STATE=$HOME_DIR/setup.state
+# What the installer's progress page shows: a phase word, and for copy, the step and the number of steps.
+PROGRESS=$HOME_DIR/setup.progress
+# Decompresses on every core; without it (a development copy), plain bzip2 does the same in several times as long.
+BUNZIP=${LIONESS_BUNZIP:-$(dirname "$0")/LionessBunzip2}
 SOURCE_FILE=$HOME_DIR/setup.source
 SETUP_PLIST=/Library/LaunchDaemons/com.lioness.setup.plist
 IN_JOB=0
 MOUNTS=""
 
 say() { echo "LionessSetup: $*"; }
+progress() { [ -n "$PROGRESS" ] && echo "$*" > "$PROGRESS" 2>/dev/null; return 0; }
 
 console_uid() {
     u=$(stat -f%u /dev/console 2>/dev/null) || u=0
@@ -84,57 +89,71 @@ root_good() {
         [ -f "$1/System/Library/CoreServices/SystemVersion.plist" ]
 }
 
+# Mountain Lion's menu bar artwork, as LionessMenuExtras and LionessSpotlight load it. BaseSystem.dmg has the Wi-Fi bars and
+# the font; the rest is only in Essentials.pkg.
+menu_asset_files() {
+    cat <<'EOF'
+System/Library/CoreServices/Menu Extras/Battery.menu/Contents/Resources/BatteryEmpty.pdf
+System/Library/CoreServices/Menu Extras/Battery.menu/Contents/Resources/BatteryLevelCapB-L.pdf
+System/Library/CoreServices/Menu Extras/Battery.menu/Contents/Resources/BatteryLevelCapB-M.pdf
+System/Library/CoreServices/Menu Extras/Battery.menu/Contents/Resources/BatteryLevelCapB-R.pdf
+System/Library/CoreServices/Menu Extras/Battery.menu/Contents/Resources/BatteryCharging.pdf
+System/Library/CoreServices/Menu Extras/Battery.menu/Contents/Resources/BatteryCharged.pdf
+System/Library/CoreServices/Menu Extras/Battery.menu/Contents/Resources/BatteryNone.pdf
+System/Library/CoreServices/Menu Extras/Bluetooth.menu/Contents/Resources/Bluetooth_Idle.pdf
+System/Library/CoreServices/Menu Extras/Bluetooth.menu/Contents/Resources/Bluetooth_Off.pdf
+System/Library/CoreServices/Menu Extras/Clock.menu/Contents/Resources/Clock.pdf
+System/Library/CoreServices/Menu Extras/Displays.menu/Contents/Resources/display.pdf
+System/Library/CoreServices/Menu Extras/Eject.menu/Contents/Resources/Eject.pdf
+System/Library/CoreServices/Menu Extras/TimeMachine.menu/Contents/Resources/TMRotatingArrow.pdf
+System/Library/CoreServices/Menu Extras/Volume.menu/Contents/Resources/Volume1.pdf
+System/Library/CoreServices/Menu Extras/Volume.menu/Contents/Resources/Volume2.pdf
+System/Library/CoreServices/Menu Extras/Volume.menu/Contents/Resources/Volume3.pdf
+System/Library/CoreServices/Menu Extras/Volume.menu/Contents/Resources/Volume4.pdf
+System/Library/CoreServices/NotificationCenter.app/Contents/Resources/menuitemNormal.tiff
+System/Library/CoreServices/NotificationCenter.app/Contents/Resources/menuitemPressed.tiff
+System/Library/CoreServices/Search.bundle/Contents/Resources/MDSearchMenuIcon.pdf
+System/Library/PrivateFrameworks/CoreWLANKit.framework/Resources/AirPortOff.pdf
+System/Library/PrivateFrameworks/CoreWLANKit.framework/Resources/AirPort0.pdf
+System/Library/PrivateFrameworks/CoreWLANKit.framework/Resources/AirPort1.pdf
+System/Library/PrivateFrameworks/CoreWLANKit.framework/Resources/AirPort2.pdf
+System/Library/PrivateFrameworks/CoreWLANKit.framework/Resources/AirPort3.pdf
+System/Library/Fonts/Base/LucidaGrande.ttc
+EOF
+}
+
 menu_assets_good() {
-    for f in \
-        "System/Library/CoreServices/Menu Extras/Battery.menu/Contents/Resources/BatteryEmpty.pdf" \
-        "System/Library/CoreServices/Menu Extras/Battery.menu/Contents/Resources/BatteryLevelCapB-L.pdf" \
-        "System/Library/CoreServices/Menu Extras/Battery.menu/Contents/Resources/BatteryLevelCapB-M.pdf" \
-        "System/Library/CoreServices/Menu Extras/Battery.menu/Contents/Resources/BatteryLevelCapB-R.pdf" \
-        "System/Library/CoreServices/Menu Extras/Battery.menu/Contents/Resources/BatteryCharging.pdf" \
-        "System/Library/CoreServices/Menu Extras/Battery.menu/Contents/Resources/BatteryCharged.pdf" \
-        "System/Library/CoreServices/Menu Extras/Battery.menu/Contents/Resources/BatteryNone.pdf" \
-        "System/Library/CoreServices/Menu Extras/Bluetooth.menu/Contents/Resources/Bluetooth_Idle.pdf" \
-        "System/Library/CoreServices/Menu Extras/Bluetooth.menu/Contents/Resources/Bluetooth_Off.pdf" \
-        "System/Library/CoreServices/Menu Extras/Clock.menu/Contents/Resources/Clock.pdf" \
-        "System/Library/CoreServices/Menu Extras/Displays.menu/Contents/Resources/display.pdf" \
-        "System/Library/CoreServices/Menu Extras/Eject.menu/Contents/Resources/Eject.pdf" \
-        "System/Library/CoreServices/Menu Extras/TimeMachine.menu/Contents/Resources/TMRotatingArrow.pdf" \
-        "System/Library/CoreServices/Menu Extras/Volume.menu/Contents/Resources/Volume1.pdf" \
-        "System/Library/CoreServices/Menu Extras/Volume.menu/Contents/Resources/Volume2.pdf" \
-        "System/Library/CoreServices/Menu Extras/Volume.menu/Contents/Resources/Volume3.pdf" \
-        "System/Library/CoreServices/Menu Extras/Volume.menu/Contents/Resources/Volume4.pdf" \
-        "System/Library/CoreServices/NotificationCenter.app/Contents/Resources/menuitemNormal.tiff" \
-        "System/Library/CoreServices/NotificationCenter.app/Contents/Resources/menuitemPressed.tiff" \
-        "System/Library/CoreServices/Search.bundle/Contents/Resources/MDSearchMenuIcon.pdf" \
-        "System/Library/PrivateFrameworks/CoreWLANKit.framework/Resources/AirPortOff.pdf" \
-        "System/Library/PrivateFrameworks/CoreWLANKit.framework/Resources/AirPort0.pdf" \
-        "System/Library/PrivateFrameworks/CoreWLANKit.framework/Resources/AirPort1.pdf" \
-        "System/Library/PrivateFrameworks/CoreWLANKit.framework/Resources/AirPort2.pdf" \
-        "System/Library/PrivateFrameworks/CoreWLANKit.framework/Resources/AirPort3.pdf" \
-        "System/Library/Fonts/Base/LucidaGrande.ttc"; do
-        [ -f "$1/$f" ] || return 1
-    done
+    menu_asset_files | while IFS= read -r f; do [ -f "$1/$f" ] || exit 1; done
 }
 
 installed_root_good() {
     root_good "$1" && [ -f "$1/.lioness-menu-extras-complete" ] && menu_assets_good "$1"
 }
 
-extract_menu_assets() {
-    package="$1" out="$2"
-    stage=""
-    result=0
-
+# The artwork BaseSystem lacks, from Essentials.pkg. Its Payload is 2.6 GB of bzip2, which one core takes a minute and a half
+# to read as far as these files. LionessBunzip2 uses every core, and tar -q stops once the last of them is out.
+extract_menu_assets() {   # Essentials.pkg out
+    package=$1 out=$2
     [ -f "$package" ] || return 1
     stage=$(mktemp -d "$WORK/menu-assets.XXXXXX") || return 1
-    xar -xf "$package" -C "$stage" Payload &&
-        tar -xf "$stage/Payload" -C "$out" \
-            --include './System/Library/CoreServices/Search.bundle/Contents/Resources/MDSearchMenuIcon.pdf' \
-            --include './System/Library/CoreServices/NotificationCenter.app/Contents/Resources/menuitemNormal.tiff' \
-            --include './System/Library/CoreServices/NotificationCenter.app/Contents/Resources/menuitemPressed.tiff' \
-            --include './System/Library/CoreServices/Menu Extras' \
-            --include './System/Library/PrivateFrameworks/CoreWLANKit.framework' || result=$?
-    rm -rf "$stage"
+    mkdir "${stage:?}/root" || return 1
+    set --
+    while IFS= read -r f; do
+        case $f in System/Library/CoreServices/*) set -- "$@" "./$f" ;; esac
+    done <<EOF
+$(menu_asset_files)
+EOF
+    result=1
+    if xar -xf "$package" -C "$stage" Payload; then
+        if [ -x "$BUNZIP" ] && "$BUNZIP" "$stage/Payload" | tar -xqf - -C "$stage/root" "$@"; then
+            result=0
+        else
+            [ -x "$BUNZIP" ] && say "the fast unpacker failed: reading the menu artwork with plain bzip2"
+            rm -rf "${stage:?}/root" && mkdir "${stage:?}/root" && tar -xqf "$stage/Payload" -C "$stage/root" "$@" && result=0
+        fi
+        [ "$result" = 0 ] && { ditto --norsrc "$stage/root" "$out" || result=1; }
+    fi
+    rm -rf "${stage:?}"
     return "$result"
 }
 
@@ -153,7 +172,8 @@ extract() {   # image out
     else
         inner=""
         if [ -f "$top/InstallMacOSX.pkg" ]; then
-            say "unpacking InstallESD.dmg (several minutes)"
+            say "unpacking InstallESD.dmg"
+            progress unpack
             xar -xf "$top/InstallMacOSX.pkg" -C "$WORK" InstallMacOSX.pkg/InstallESD.dmg || fail "could not unpack the installer in $image."
             mv "$WORK/InstallMacOSX.pkg/InstallESD.dmg" "$WORK/InstallESD.dmg"
             inner=$WORK/InstallESD.dmg
@@ -171,14 +191,19 @@ extract() {   # image out
 
     say "copying the system files"
     mkdir -p "$out"
+    # Steps for the progress page: the menu artwork counts for about two thirds of the time, the rest a step each.
+    step=0 steps=19
+    progress copy $step $steps
 
     extras="System/Library/CoreServices/Menu Extras"
     ditto --norsrc "$base/$extras" "$out/$extras" || fail "could not copy the BaseSystem Menu Extras."
     extract_menu_assets "$esd/Packages/Essentials.pkg" "$out" || fail "could not extract Mountain Lion Menu Extras and menu artwork."
+    step=8; progress copy $step $steps
 
     for d in usr/lib usr/share/icu bin sbin System/Library/Frameworks System/Library/PrivateFrameworks \
              System/Library/CoreServices/SystemVersion.plist System/Library/Fonts "System/Library/Keyboard Layouts" \
              System/Library/ColorSync System/Library/CoreServices/CoreTypes.bundle; do
+        step=$((step + 1)); progress copy $step $steps
         [ -e "$base/$d" ] || continue
         mkdir -p "$out/$(dirname "$d")"
         ditto --norsrc "$base/$d" "$out/$d" || fail "could not copy $d. Is the disk full?"
@@ -249,11 +274,16 @@ activate() {   # The tweak and the daemon go on only now, so no app is ever inje
         launchctl bootstrap "gui/$u" /Library/LaunchAgents/com.lioness.menud.plist || say "note: com.lioness.menud will start at next login"
         launchctl bootstrap "gui/$u" /Library/LaunchAgents/com.lioness.menu-extras.plist || say "note: Menu Extras will start at next login"
     fi
+    # The menu bar's own agents come back on their own, now with the menu tweak and Lioness's menu extras in their place.
+    for agent in MenuBarAgent ControlCenter NotificationCenter DockHelper "Siri AI" Spotlight; do
+        pkill -x "$agent" >/dev/null 2>&1 || true
+    done
 }
 
 setup() {   # download | keep | image path
     what=$1
     echo running > "$STATE"
+    progress start
     image=""
     case "$what" in
     keep)
@@ -267,7 +297,9 @@ setup() {   # download | keep | image path
         [ "$have" -gt "$SIZE" ] && { rm -f "${image:?}"; have=0; }
         if [ "$have" != "$SIZE" ]; then
             say "downloading $URL (resuming from $have bytes)"
-            /usr/bin/curl -fL --retry 10 --retry-delay 15 --retry-all-errors -C - -o "$image" "$URL" || fail "the download from Apple did not finish. It resumes from where it stopped when you try again."
+            progress download
+            # Quiet: the installer's progress page follows the file's size, and curl's meter would fill the log.
+            /usr/bin/curl -fsSL --retry 10 --retry-delay 15 --retry-all-errors -C - -o "$image" "$URL" || fail "the download from Apple did not finish. It resumes from where it stopped when you try again."
         fi
         [ "$(stat -f%z "$image")" = "$SIZE" ] || { rm -f "${image:?}"; fail "the download from Apple came back the wrong size."; }
         ;;
@@ -285,6 +317,7 @@ setup() {   # download | keep | image path
     else
         prepare_root "$ROOT_DIR"
     fi
+    progress activate
     activate
     rm -rf "${HOME_DIR:?}/setup-work"
     echo done > "$STATE"
@@ -298,7 +331,7 @@ trap detach_all EXIT
 case "${1:-}" in
 --extract)
     [ $# = 3 ] || { echo "usage: $0 --extract image.dmg outdir" >&2; exit 2; }
-    HOME_DIR=$3; STATE=/dev/null; WORK=${LIONESS_WORK:-${TMPDIR:-/tmp}/lioness-extract}
+    HOME_DIR=$3; STATE=/dev/null; PROGRESS=""; WORK=${LIONESS_WORK:-${TMPDIR:-/tmp}/lioness-extract}
     mkdir -p "$3"
     extract "$2" "$3"
     say "done: $(du -sh "$3" | cut -f1) in $3"

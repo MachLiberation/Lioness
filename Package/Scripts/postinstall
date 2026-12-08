@@ -52,9 +52,12 @@ if [ -n "$CONSOLE" ]; then
     launchctl asuser "$CONSOLE" sudo -u "#$CONSOLE" defaults write -g NSConvolutionOverride1 -float 4
 fi
 SOURCE=""
+PAGES=0
 WORK="$HOME_DIR/setup-work"
 # Written by the installer page, as the user. Trusted only if owned by that user.
 if [ -f "$CHOICES/choice" ] && [ -n "$CONSOLE" ] && [ "$(stat -f%u "$CHOICES/choice")" = "$CONSOLE" ]; then
+    PAGES=1   # Installer loaded the plugins, so the progress page after this one follows the setup job
+
     KIND=$(sed -n 1p "$CHOICES/choice")
     PICKED=$(sed -n 2p "$CHOICES/choice")
     case "$KIND" in
@@ -106,13 +109,15 @@ if [ "$SOURCE" = none ]; then
     exit 0
 fi
 
-# The setup job. Quick cases finish while Installer waits; a download reports by notification when it is done.
+# The setup job. Installer's next page shows its progress; without that page, quick cases finish while Installer waits,
+# and a download reports by notification when it is done.
 printf '%s\n' "$SOURCE" > "$HOME_DIR/setup.source"
-rm -f "${HOME_DIR:?}/setup.state"
+rm -f "${HOME_DIR:?}/setup.state" "${HOME_DIR:?}/setup.progress"
 cp -f "$HOME_DIR/com.lioness.setup.plist" /Library/LaunchDaemons/com.lioness.setup.plist
 chown root:wheel /Library/LaunchDaemons/com.lioness.setup.plist
 chmod 644 /Library/LaunchDaemons/com.lioness.setup.plist
 launchctl bootstrap system /Library/LaunchDaemons/com.lioness.setup.plist || { echo "could not start com.lioness.setup" >&2; exit 1; }
+[ "$PAGES" = 1 ] && exit 0
 [ "$SOURCE" = download ] && { echo "Downloading Mountain Lion in the background."; exit 0; }
 WAITED=0
 while [ "$WAITED" -lt 300 ]; do
@@ -120,10 +125,4 @@ while [ "$WAITED" -lt 300 ]; do
     sleep 3
     WAITED=$((WAITED + 3))
 done
-pkill -x MenuBarAgent >/dev/null 2>&1 || true
-pkill -x ControlCenter >/dev/null 2>&1 || true
-pkill -x NotificationCenter >/dev/null 2>&1 || true
-pkill -x DockHelper >/dev/null 2>&1 || true
-pkill -x "Siri AI" >/dev/null 2>&1 || true
-pkill -x Spotlight >/dev/null 2>&1 || true
 exit 0

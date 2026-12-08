@@ -9,7 +9,7 @@
     <key>CFBundleShortVersionString</key><string>VERSION</string>
     <key>CFBundleVersion</key><string>VERSION</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-    <key>InstallerSectionTitle</key><string>Mountain Lion Image</string>
+    <key>InstallerSectionTitle</key><string>Mountain Lion</string>
     <key>NSPrincipalClass</key><string>LionessImageSection</string>
 </dict>
 </plist>

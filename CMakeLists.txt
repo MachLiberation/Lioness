@@ -64,6 +64,10 @@ target_compile_options(LionessSpotlight PRIVATE -fobjc-arc -Wno-deprecated-decla
 target_link_libraries(LionessSpotlight PRIVATE LionessClient LionessMenuClient
     "-framework AppKit" "-framework CoreServices" "-framework CoreText")
 
+add_executable(LionessBunzip2 Tools/LionessBunzip2.c)
+target_compile_options(LionessBunzip2 PRIVATE -O2)
+target_link_libraries(LionessBunzip2 PRIVATE bz2)
+
 add_executable(LionessMenuExtras MACOSX_BUNDLE
     Tools/LionessMenuExtras.m
     Tools/MenuExtras/Artwork.m
