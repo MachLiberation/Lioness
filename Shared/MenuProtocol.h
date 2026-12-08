@@ -21,6 +21,11 @@
 #include <mach/message.h>
 #include <stdint.h>
 
+#ifdef __OBJC__
+@class NSString;
+static NSString *const lionessVolumeSliderKind = @"volumeSlider";
+#endif
+
 #define LIONESS_MENU_SERVICE      "com.lioness.menud"
 #define LIONESS_MENU_TOKEN_CLASS  "com.apple.app-sandbox.mach"
 #define LIONESS_MENU_TOKEN_PATH   "/private/var/ammonia/core/tweaks/.com.lioness.menud.token"

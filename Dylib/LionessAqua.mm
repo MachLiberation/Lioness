@@ -14,10 +14,14 @@
 
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
+#import "../Shared/WindowBlur.h"
 #include "../Client/LionessClient.h"
+#import "../Shared/MenuExtrasNotifications.h"
+#include <bit>
 #include <dobby.h>
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
+#include <mach-o/getsect.h>
 #include <objc/message.h>
 #include <objc/Runtime.h>
 #include <os/log.h>
@@ -260,53 +264,9 @@ static BOOL ApplyWindowFrame(CALayer *layer, NSDictionary *options, BOOL result)
 
 static void UpdateTitlebarLine(NSView *view);
 
-// Lion's bar art is 22 points high and speckled. Stretching it for a toolbar would smear the speckle into streaks, or lose it. So it is pulled apart: each row's
-// average is the gradient, which stretches to the bar's height, and what is left over in a block of the art is the speckle, which tiles at its own size.
-// Built as one 64-point tile and repeated horizontally across the bar, so it covers any width without stretching.
 static constexpr uint32_t kBarTilePoints = 64;
 static NSString *const kTitlebarFillName = @"lioness.titlebarFill";
 static NSString *const kTitlebarLineName = @"lioness.titlebarLine";
-static CGImageRef CreateSpeckledBar(CGImageRef art, uint32_t artPoints, uint32_t artHeight, uint32_t height, uint32_t scale) {
-    size_t artWidth = CGImageGetWidth(art), artRows = CGImageGetHeight(art);
-    uint8_t *source = (uint8_t *)malloc(artWidth * artRows * 4);
-    if (!source) return NULL;
-    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
-    CGContextRef in = CGBitmapContextCreate(source, artWidth, artRows, 8, artWidth * 4, space, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
-    CGContextDrawImage(in, CGRectMake(0, 0, artWidth, artRows), art);   // row 0 of this memory is the art's top
-    CGContextRelease(in);
-    size_t rows = artHeight * scale, firstRow = LIONESS_PADDING * scale, tile = kBarTilePoints * scale, firstColumn = (artWidth - tile) / 2;
-    size_t width = tile, high = height * scale;
-    uint8_t *out = (uint8_t *)malloc(width * high * 4);
-    float *mean = (float *)calloc(rows * 3, sizeof(float));
-    if (!out || !mean) { free(source); free(out); free(mean); CGColorSpaceRelease(space); return NULL; }
-    for (size_t y = 0; y < rows; y++)
-        for (size_t x = 0; x < tile; x++)
-            for (int c = 0; c < 3; c++) mean[y * 3 + c] += source[((firstRow + y) * artWidth + firstColumn + x) * 4 + c] / (float)tile;
-    for (size_t y = 0; y < high; y++) {
-        float at = high > 1 ? (float)y * (rows - 1) / (high - 1) : 0;
-        size_t low = (size_t)at, up = MIN(low + 1, rows - 1);
-        float mix = at - low;
-        size_t tileRow = y % rows;
-        for (size_t x = 0; x < width; x++) {
-            const uint8_t *p = source + ((firstRow + tileRow) * artWidth + firstColumn + x) * 4;
-            uint8_t *q = out + (y * width + x) * 4;
-            for (int c = 0; c < 3; c++) {
-                float gradient = mean[low * 3 + c] * (1 - mix) + mean[up * 3 + c] * mix;
-                float value = gradient + (p[c] - mean[tileRow * 3 + c]);
-                q[c] = (uint8_t)(value < 0 ? 0 : value > 255 ? 255 : value);
-            }
-            q[3] = 255;
-        }
-    }
-    free(source);
-    free(mean);
-    CGContextRef result = CGBitmapContextCreate(out, width, high, 8, width * 4, space, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
-    CGColorSpaceRelease(space);
-    CGImageRef image = result ? CGBitmapContextCreateImage(result) : NULL;
-    if (result) CGContextRelease(result);
-    free(out);
-    return image;
-}
 
 template <typename F> static bool Override(const char *className, SEL selector, IMP replacement, F *original);
 
@@ -329,23 +289,34 @@ static void UpdateTitlebarBackground(NSView *view) {
         for (CALayer *sub in layer.sublayers) if ([sub.name isEqual:kTitlebarFillName]) sub.hidden = YES;
         return;
     }   // the app draws there itself
-    LionessRequest r = {};
-    r.kind = LionessWindowFrame;
-    r.state = gForceActive || window.isKeyWindow || window.isMainWindow ? LionessStateActive : LionessStateInactive;
-    r.width = 400;   // wide, because the left has Lion's empty widget wells: the centred crop misses them
-    r.height = 22;   // Lion's art is this height whatever is asked for; taller bars stretch it (see below)
-    r.scale = ScaleOf(@{}, window.backingScaleFactor);
-    CGImageRef bar = LionessCopyCachedImage(&r, NULL);
-    if (!bar) return;
     CGRect bounds = layer.bounds;
     uint32_t height = (uint32_t)ceil(bounds.size.height);
     if (!height || height > 400 || bounds.size.width < 1) return;
+    uint32_t scale = ScaleOf(@{}, window.backingScaleFactor);
+    bool active = gForceActive || window.isKeyWindow || window.isMainWindow;
+    NSString *type = window.toolbar ? @"kCUIWindowTypeTextured" : @"regularwin";
+    NSDictionary *options = @{
+        @"widget" : @"kCUIWidgetWindowFrame",
+        @"windowtype" : type,
+        @"state" : active ? @"normal" : @"inactive",
+        @"kCUIWindowFrameUnifiedTitleBarHeightKey" : @(height),
+        @"kCUIWindowFrameRoundedTopCornersKey" : @NO,
+        @"kCUIWindowFrameRoundedBottomCornersKey" : @NO,
+        @"is.flipped" : @NO
+    };
+    uint32_t width = 400;
+    CGImageRef bar = LionessCopyDrawnImage((__bridge CFDictionaryRef)options, width, height, scale);
+    if (!bar) return;
     static NSMutableDictionary *bars = [NSMutableDictionary new];
-    NSString *key = [NSString stringWithFormat:@"%u %u %u", height, r.scale, r.state];
+    NSString *key = [NSString stringWithFormat:@"%@ %u %u %d", type, height, scale, active];
     id contents = bars[key];
     if (!contents) {
-        CGImageRef built = CreateSpeckledBar(bar, r.width, r.height, height, r.scale);
-        if (!built) return;
+        CGRect crop = CGRectMake((LIONESS_PADDING + (width - kBarTilePoints) / 2) * scale, LIONESS_PADDING * scale, kBarTilePoints * scale, height * scale);
+        CGImageRef built = CGImageCreateWithImageInRect(bar, crop);
+        if (!built) {
+            CGImageRelease(bar);
+            return;
+        }
         contents = (__bridge id)built;
         bars[key] = contents;
         CGImageRelease(built);
@@ -375,7 +346,7 @@ static void UpdateTitlebarBackground(NSView *view) {
     CALayer *tile = fill.sublayers.firstObject;
     tile.frame = CGRectMake(0, 0, kBarTilePoints, bounds.size.height);
     tile.contents = contents;
-    tile.contentsScale = r.scale;
+    tile.contentsScale = scale;
     tile.contentsGravity = kCAGravityTopLeft;
     tile.contentsCenter = CGRectMake(0, 0, 1, 1);
     tile.contentsRect = CGRectMake(0, 0, 1, 1);
@@ -396,6 +367,7 @@ static void UpdateTitlebarBackground(NSView *view) {
             title.textColor = NSColor.windowFrameTextColor;
         }
     }
+    CGImageRelease(bar);
 }
 
 // Bars at the foot of a split view item, such as Finder's path and status bars. Each sits in its own accessory clip
@@ -711,10 +683,42 @@ static void PaintMenuArtOrSolid(NSView *view, NSColor *fallback) {
 
 static bool UsesLinenCards(NSWindow *window);
 static bool IsInSidebar(NSView *view);
+void InstallFinderThumbnails(void);
+
+static bool IsFinder(void) {
+    static bool finder = [NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.apple.finder"];
+    return finder;
+}
+
+static NSTableView *SidebarTable(NSTableRowView *row) {
+    NSView *view = row.superview;
+    while (view && ![view isKindOfClass:NSTableView.class]) view = view.superview;
+    return (NSTableView *)view;
+}
+
+static bool FinderSidebarUsesPrimaryColor(NSWindow *window, NSTableView *table) {
+    if (gForceActive || window.isKeyWindow || !table) return true;
+    NSResponder *responder = window.firstResponder;
+    return ![responder isKindOfClass:NSView.class] || (responder != table && ![(NSView *)responder isDescendantOf:table]);
+}
+
 static const void *const kMaterialKey = &kMaterialKey;
 static void UpdateMaterial(NSVisualEffectView *view) {
     NSWindow *window = view.window;
     if (!window) return;
+    static Class titlebarBackground = objc_getClass("NSTitlebarBackgroundView");
+    if (!window.titlebarAppearsTransparent) {
+        for (NSView *parent = view.superview; parent; parent = parent.superview) {
+            if (![parent isKindOfClass:titlebarBackground]) continue;
+            for (CALayer *fill in parent.layer.sublayers) {
+                if ([fill.name isEqual:kTitlebarFillName] && !fill.hidden) {
+                    view.layer.hidden = YES;
+                    return;
+                }
+            }
+            break;
+        }
+    }
     static Class rootMenuBg = objc_getClass("NSRootMenuWindowBackgroundView");
     static Class wmMenuBg = objc_getClass("NSMenuWindowManagerBackgroundView");
     static Class sheetDim = objc_getClass("NSSheetEffectDimmingMaskingView");
@@ -748,7 +752,8 @@ static void UpdateMaterial(NSVisualEffectView *view) {
         for (CALayer *sub in view.layer.sublayers) if (![sub.delegate isKindOfClass:NSView.class]) sub.hidden = YES;
 
         if (isPopover) {
-            PaintMenuArtOrSolid(view, [NSColor colorWithSRGBRed:0.96 green:0.96 blue:0.96 alpha:1]);
+            ApplyMountainLionWindowBlur(window);
+            PaintMenuArtOrSolid(view, [NSColor colorWithSRGBRed:0.96 green:0.96 blue:0.96 alpha:0.95]);
         } else if (material == NSVisualEffectMaterialHUDWindow || material == NSVisualEffectMaterialFullScreenUI) {
             view.layer.contents = nil;
             view.layer.backgroundColor = [NSColor colorWithSRGBRed:0.110 green:0.110 blue:0.110 alpha:0.90].CGColor;
@@ -772,20 +777,42 @@ static void UpdateMaterial(NSVisualEffectView *view) {
         return;
     }
     bool active = WindowIsActive(window);
+    bool finderSelection = false;
+    bool focused = false;
+    uint32_t height = 22;
+    NSString *variant = selection ? @"variant.gradient.FinderSideBar" : @"kCUIVariantGradientSideBar";
     if (selection) {
         NSView *parent = view.superview;
-        if ([parent isKindOfClass:NSTableRowView.class] && !IsInSidebar(parent)) active = gForceActive || ((NSTableRowView *)parent).emphasized;
+        if ([parent isKindOfClass:NSTableRowView.class]) {
+            NSTableRowView *row = (NSTableRowView *)parent;
+            bool sidebar = IsInSidebar(row);
+            if (!sidebar) active = gForceActive || row.emphasized;
+            if (sidebar && IsFinder()) {
+                finderSelection = true;
+                NSTableView *table = SidebarTable(row);
+                NSInteger index = [table rowForView:row];
+                bool adjoining = index > 0 && [table isRowSelected:index - 1];
+                variant = adjoining ? @"kCUIVariantGradientSideBarSelectionMultiple" : @"kCUIVariantGradientSideBarSelection";
+                focused = FinderSidebarUsesPrimaryColor(window, table);
+                height = MAX(1, ceil(NSHeight(row.bounds)));
+            }
+        }
     }
     uint32_t scale = ScaleOf(@{}, window.backingScaleFactor);
-    NSString *drawn = [NSString stringWithFormat:@"%d %d %u", selection, active, scale];
+    NSString *drawn = [NSString stringWithFormat:@"%@ %d %d %u %u", variant, active, focused, height, scale];
     for (CALayer *sub in view.layer.sublayers) if (![sub.delegate isKindOfClass:NSView.class]) sub.hidden = YES;   // the blur/native selection, not any content
     if ([objc_getAssociatedObject(view, kMaterialKey) isEqual:drawn] && view.layer.contents) return;
-    NSMutableDictionary *o = [NSMutableDictionary dictionaryWithObjectsAndKeys:@"gradient", @"widget", selection ? @"variant.gradient.FinderSideBar" : @"kCUIVariantGradientSideBar", @"kCUIVariantKey", @"normal", @"state", nil];
-    if (!active) o[@"kCUIPresentationStateKey"] = @"kCUIPresentationStateInactive";
+    NSMutableDictionary *o = [NSMutableDictionary dictionaryWithObjectsAndKeys:@"gradient", @"widget", variant, @"kCUIVariantKey", @"normal", @"state", nil];
+    if (finderSelection) {
+        o[@"state"] = active ? @"normal" : @"inactive";
+        o[@"focus"] = @(focused);
+    } else if (!active) {
+        o[@"kCUIPresentationStateKey"] = @"kCUIPresentationStateInactive";
+    }
     if (IsGraphite()) o[@"lioness.graphite"] = @YES;
-    CGImageRef lion = LionessCopyDrawnImage((__bridge CFDictionaryRef)o, 64, 22, scale);
+    CGImageRef lion = LionessCopyDrawnImage((__bridge CFDictionaryRef)o, 64, height, scale);
     if (!lion) return;
-    CGImageRef contents = CreateLayerContents(lion, CGSizeMake(64, 22), scale);
+    CGImageRef contents = CreateLayerContents(lion, CGSizeMake(64, height), scale);
     CGImageRelease(lion);
     if (!contents) return;
     if (selection && view.maskImage) view.maskImage = nil;
@@ -1125,13 +1152,27 @@ static void DressMenuItem(NSTableRowView *row) {
         NSMenuItem *item = ((NSMenuItem *(*)(id, SEL))objc_msgSend)(view, @selector(menuItem));
         if (![item isKindOfClass:NSMenuItem.class] || item.isSeparatorItem) continue;
         bool selected = MenuRowIsHighlighted(row) && item.isEnabled;
-        bool onDark = selected ? SurfaceIsDark(@{ @"widget": @"kCUIWidgetMenuItem", @"state": @"pressed" }, 64, 22) : SurfaceIsDark(@{ @"widget": @"kCUIWidgetMenu", @"state": @"normal" }, 64, 64);
+        bool onDark = selected || SurfaceIsDark(@{@"widget" : @"kCUIWidgetMenu", @"state" : @"normal"}, 64, 64);
         NSColor *color = !item.isEnabled ? (onDark ? [NSColor colorWithWhite:1 alpha:0.45] : NSColor.disabledControlTextColor) : onDark ? NSColor.whiteColor : NSColor.blackColor;
         Ivar arrowIvar = class_getInstanceVariable(itemClass, "_keyEquivalentTextField");
         id arrow = item.hasSubmenu && arrowIvar ? object_getIvar(view, arrowIvar) : nil;
         for (NSView *part in view.subviews) {
-            if ([part isKindOfClass:NSTextField.class]) ((NSTextField *)part).textColor = color;
-            else if ([part isKindOfClass:NSImageView.class] && ((NSImageView *)part).image.isTemplate) ((NSImageView *)part).contentTintColor = color;
+            if ([part isKindOfClass:NSTextField.class]) {
+                NSTextField *field = (NSTextField *)part;
+                if (![field.textColor isEqual:color]) field.textColor = color;
+                NSAttributedString *title = field.attributedStringValue;
+                [title enumerateAttribute:NSForegroundColorAttributeName
+                                  inRange:NSMakeRange(0, title.length)
+                                  options:0
+                               usingBlock:^(id value, NSRange range, BOOL *stop) {
+                                   if (!value || [color isEqual:value]) return;
+                                   NSMutableAttributedString *styled = [[title mutableCopy] autorelease];
+                                   [styled addAttribute:NSForegroundColorAttributeName value:color range:NSMakeRange(0, title.length)];
+                                   field.attributedStringValue = styled;
+                                   *stop = YES;
+                               }];
+            } else if ([part isKindOfClass:NSImageView.class] && ((NSImageView *)part).image.isTemplate)
+                ((NSImageView *)part).contentTintColor = color;
         }
         if ([arrow isKindOfClass:NSTextField.class])
             SetSubmenuArrow(arrow, SubmenuArrow(onDark, item.isEnabled, view.userInterfaceLayoutDirection == NSUserInterfaceLayoutDirectionRightToLeft));
@@ -1146,6 +1187,7 @@ static void HookMenuBackgroundLayout(NSView *self, SEL _cmd) {
     CALayer *layer = self.layer;
     if (!layer || !self.window || self.bounds.size.width < 1) return;
     StylePopupMenu(self);
+    ApplyMountainLionWindowBlur(self.window);
     uint32_t scale = ScaleOf(@{}, self.window.backingScaleFactor);
     CGImageRef lion = LionessCopyDrawnImage((__bridge CFDictionaryRef)@{ @"widget": @"kCUIWidgetMenu", @"state": @"normal" }, 64, 64, scale);
     if (!lion) return;
@@ -1160,6 +1202,7 @@ static void HookMenuBackgroundLayout(NSView *self, SEL _cmd) {
 static void (*gOrigMenuWMBackgroundLayout)(NSView *, SEL);
 static void HookMenuWMBackgroundLayout(NSView *self, SEL _cmd) {
     gOrigMenuWMBackgroundLayout(self, _cmd);
+    ApplyMountainLionWindowBlur(self.window);
     CALayer *layer = self.layer;
     if (!layer || !self.window || self.bounds.size.width < 1) return;
     uint32_t scale = ScaleOf(@{}, self.window.backingScaleFactor);
@@ -1171,6 +1214,31 @@ static void HookMenuWMBackgroundLayout(NSView *self, SEL _cmd) {
     for (CALayer *sub in layer.sublayers) if (!sub.delegate) sub.hidden = YES;
     SetContents(layer, contents, scale, CGRectMake(0.49, 0.49, 0.02, 0.02));
     CGImageRelease(contents);
+}
+
+static void UpdatePopoverBlur(NSView *frame) {
+    SEL selector = sel_registerName("shouldBlurBackground");
+    if ([frame respondsToSelector:selector] && !((BOOL (*)(id, SEL))objc_msgSend)(frame, selector)) return;
+    ApplyMountainLionWindowBlur(frame.window);
+}
+
+static void (*gOrigPopoverLayout)(NSView *, SEL);
+static void HookPopoverLayout(NSView *self, SEL cmd) {
+    gOrigPopoverLayout(self, cmd);
+    UpdatePopoverBlur(self);
+}
+
+static void (*gOrigPopoverBlurUpdate)(NSView *, SEL);
+static void HookPopoverBlurUpdate(NSView *self, SEL cmd) {
+    gOrigPopoverBlurUpdate(self, cmd);
+    SEL selector = sel_registerName("shouldBlurBackground");
+    if (![self respondsToSelector:selector] || ((BOOL (*)(id, SEL))objc_msgSend)(self, selector)) ApplyMountainLionWindowBlur(self.window, true);
+}
+
+static void (*gOrigPopoverMoved)(NSView *, SEL);
+static void HookPopoverMoved(NSView *self, SEL cmd) {
+    gOrigPopoverMoved(self, cmd);
+    UpdatePopoverBlur(self);
 }
 
 // macOS 27 alerts use NSGlassView over _NSAlertPanel; hide it so Lion's solid #EDEDED window frame shows cleanly.
@@ -1527,6 +1595,8 @@ static void HookSDFLayout(CALayer *self, SEL _cmd) {
 
     NSWindow *win = WindowForLayer(self);
     bool linenCard = UsesLinenCards(win);
+    if (!linenCard && ([win.className containsString:@"Popover"] || [win.contentView.superview isKindOfClass:objc_getClass("NSPopoverFrame")]))
+        ApplyMountainLionWindowBlur(win);
 
     BOOL dark = IsDarkForSDFLayer(self);
     CGColorRef bgColor = dark
@@ -1746,6 +1816,20 @@ static BOOL (*gOrigDisabledText)(NSButtonCell *, SEL);
 static BOOL HookDisabledText(NSButtonCell *self, SEL _cmd) { return !self.isEnabled; }
 static id (*gOrigSegmentLabelAppearance)(id, SEL, id);
 // AppKit asks for those appearances when it makes a segment's label and icon, and not again when the segment is selected, so they would keep the look they started with.
+static char kFinderToolbarGlyphKey;
+static NSImage *LionGlyph(NSString *source, NSSize size, bool selected, bool toolbarGlyph = false, int sidebarState = -1);
+
+static NSImage *FinderSegmentGlyph(NSView *item, NSImage *image) {
+    NSString *source = objc_getAssociatedObject(image, &kFinderToolbarGlyphKey);
+    if (!source) return image;
+
+    BOOL selected = ((BOOL (*)(id, SEL))objc_msgSend)(item, @selector(selected));
+    return LionGlyph(source, image.size, selected, true) ?: image;
+}
+
+static void (*gOrigSegmentSetImage)(NSView *, SEL, NSImage *);
+static void HookSegmentSetImage(NSView *self, SEL _cmd, NSImage *image) { gOrigSegmentSetImage(self, _cmd, FinderSegmentGlyph(self, image)); }
+
 static void RefreshSegmentContent(NSView *item) {
     NSAppearance *look = SegmentContentAppearance(item, nil);
     if (!look) return;
@@ -1753,14 +1837,63 @@ static void RefreshSegmentContent(NSView *item) {
         Ivar ivar = class_getInstanceVariable(item.class, name);
         NSView *content = ivar ? object_getIvar(item, ivar) : nil;
         if (!content) continue;
+        if ([content isKindOfClass:NSImageView.class]) {
+            NSImageView *imageView = (NSImageView *)content;
+            NSImage *image = FinderSegmentGlyph(item, imageView.image);
+            if (image != imageView.image) imageView.image = image;
+        }
         content.appearance = look;
         content.needsDisplay = YES;
     }
 }
+
+static void RefreshFinderSegmentBezel(NSView *item) {
+    static thread_local bool updating;
+    if (!IsFinder() || updating) return;
+    if (!objc_getAssociatedObject(((NSImage *(*)(id, SEL))objc_msgSend)(item, @selector(image)), &kFinderToolbarGlyphKey)) return;
+
+    SEL update = sel_registerName("_updateBezelView");
+    if (![item respondsToSelector:update]) return;
+
+    updating = true;
+    ((void (*)(id, SEL))objc_msgSend)(item, update);
+    updating = false;
+}
+
+static void (*gOrigSegmentSetHighlighted)(NSView *, SEL, BOOL);
+static void HookSegmentSetHighlighted(NSView *self, SEL _cmd, BOOL highlighted) {
+    gOrigSegmentSetHighlighted(self, _cmd, highlighted);
+    RefreshFinderSegmentBezel(self);
+}
+
+static void (*gOrigSegmentSetLeadingState)(NSView *, SEL, NSInteger);
+static void HookSegmentSetLeadingState(NSView *self, SEL _cmd, NSInteger state) {
+    gOrigSegmentSetLeadingState(self, _cmd, state);
+    RefreshFinderSegmentBezel(self);
+}
+
+static void (*gOrigSegmentSetTrailingState)(NSView *, SEL, NSInteger);
+static void HookSegmentSetTrailingState(NSView *self, SEL _cmd, NSInteger state) {
+    gOrigSegmentSetTrailingState(self, _cmd, state);
+    RefreshFinderSegmentBezel(self);
+}
+
 static void (*gOrigSegmentSetSelected)(NSView *, SEL, BOOL);
 static void HookSegmentSetSelected(NSView *self, SEL _cmd, BOOL selected) {
     gOrigSegmentSetSelected(self, _cmd, selected);
     RefreshSegmentContent(self);
+    RefreshFinderSegmentBezel(self);
+}
+
+static void (*gOrigSegmentLayout)(NSView *, SEL);
+static void HookSegmentLayout(NSView *self, SEL _cmd) {
+    gOrigSegmentLayout(self, _cmd);
+    Ivar ivar = class_getInstanceVariable(self.class, "_imageView");
+    NSImageView *view = ivar ? object_getIvar(self, ivar) : nil;
+    if ([view isKindOfClass:NSImageView.class]) {
+        NSImage *image = FinderSegmentGlyph(self, view.image);
+        if (image != view.image) view.image = image;
+    }
 }
 static id HookSegmentLabelAppearance(id self, SEL _cmd, id view) { return SegmentContentAppearance(self, gOrigSegmentLabelAppearance(self, _cmd, view)); }
 static id (*gOrigSegmentImageAppearance)(id, SEL, id);
@@ -1857,8 +1990,11 @@ static constexpr CGFloat kToolbarMarginTaken = 2;
 static void (*gOrigToolbarSetFrame)(NSView *, SEL, NSRect);
 static void HookToolbarSetFrame(NSView *self, SEL _cmd, NSRect frame) {
     if (frame.origin.x == 0 && self.superview && frame.size.width == self.superview.bounds.size.width) {
-        frame.origin.x = -kToolbarMarginTaken;
-        frame.size.width += 2 * kToolbarMarginTaken;
+        NSWindow *window = self.window;
+        bool finderBrowser = [NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.apple.finder"] && [window.className containsString:@"BrowserWindow"] &&
+                             [window.toolbar.identifier isEqualToString:@"Browser"];
+        CGFloat inset = finderBrowser ? 3.5 : -kToolbarMarginTaken;
+        frame = NSInsetRect(frame, inset, 0);
     }
     gOrigToolbarSetFrame(self, _cmd, frame);
 }
@@ -1890,6 +2026,7 @@ static void UpdateBottomBars(NSView *view) {
     if ([view isKindOfClass:objc_getClass("NSVibrantSplitDividerView")]) UpdateVibrantDivider(view);
     if ([view isKindOfClass:objc_getClass("NSToolbarItemViewer")]) UpdateToolbarBezel(view);
     if ([view isKindOfClass:objc_getClass("UnifiedField")]) UpdateFieldBezel(view);
+    if (IsFinder() && [view isKindOfClass:NSTableRowView.class] && ((NSTableRowView *)view).isSelected) DressSidebarRow((NSTableRowView *)view);
     for (NSView *sub in view.subviews) UpdateBottomBars(sub);
 }
 
@@ -2233,29 +2370,52 @@ static NSDictionary *GlyphSources(void) {
 }
 
 static const void *const kLionGlyphKey = &kLionGlyphKey;
-static NSImage *LionGlyph(NSString *source, NSSize size, bool selected) {
+static const void *const kLionSidebarStateKey = &kLionSidebarStateKey;
+static const void *const kLionSidebarArtworkKey = &kLionSidebarArtworkKey;
+static NSImage *LionGlyph(NSString *source, NSSize size, bool selected, bool toolbarGlyph, int sidebarState) {
     static NSMutableDictionary *cache = [NSMutableDictionary new];
     if (size.width < 1 || size.height < 1) size = NSMakeSize(16, 16);
-    uint32_t width = (uint32_t)ceil(size.width), height = (uint32_t)ceil(size.height), scale = ScaleOf(@{}, NSScreen.mainScreen.backingScaleFactor ?: 2);
-    NSString *key = [NSString stringWithFormat:@"%@ %u %u %u %d", source, width, height, scale, selected];
+    uint32_t scale = ScaleOf(@{}, NSScreen.mainScreen.backingScaleFactor ?: 2);
+    if (toolbarGlyph && [source isEqualToString:@"ToolbarArrangeBy"]) size = scale == 1 ? NSMakeSize(16, 12) : NSMakeSize(17, 13);
+
+    uint32_t width = (uint32_t)ceil(size.width), height = (uint32_t)ceil(size.height);
+    NSString *key = [NSString stringWithFormat:@"%@ %u %u %u %d %d %d", source, width, height, scale, selected, toolbarGlyph, sidebarState];
     @synchronized (cache) { if (NSImage *known = cache[key]) return known; }
-    NSDictionary *request = selected ? @{ @"widget": @"lioness.image", @"source": source, @"selected": @YES } : @{ @"widget": @"lioness.image", @"source": source };
+    NSString *widget = toolbarGlyph ? @"lioness.toolbar.glyph" : sidebarState >= 0 ? @"lioness.sidebar.image" : @"lioness.image";
+    NSMutableDictionary *request = [NSMutableDictionary dictionaryWithDictionary:selected
+                                                                                     ? @{@"widget" : widget,
+                                                                                         @"source" : source,
+                                                                                         @"selected" : @YES}
+                                                                                     : @{@"widget" : widget, @"source" : source}];
+    if (sidebarState >= 0) {
+        request[@"sidebar.active"] = @((sidebarState & 1) != 0);
+        request[@"sidebar.emphasized"] = @((sidebarState & 2) != 0);
+    }
     CGImageRef lion = LionessCopyDrawnImage((__bridge CFDictionaryRef)request, width, height, scale);
     if (!lion) return nil;
     CGImageRef cropped = CGImageCreateWithImageInRect(lion, CGRectMake(LIONESS_PADDING * scale, LIONESS_PADDING * scale, width * scale, height * scale));
-    CGImageRelease(lion);
-    if (!cropped) return nil;
+    if (!cropped) {
+        CGImageRelease(lion);
+        return nil;
+    }
     NSBitmapImageRep *rep = [[[NSBitmapImageRep alloc] initWithCGImage:cropped] autorelease];
     CGImageRelease(cropped);
-    rep.size = NSMakeSize(width, height);
-    NSImage *image = [[[NSImage alloc] initWithSize:NSMakeSize(width, height)] autorelease];
+    NSSize imageSize = NSMakeSize(width, height);
+    rep.size = imageSize;
+    NSImage *image = [[[NSImage alloc] initWithSize:imageSize] autorelease];
     [image addRepresentation:rep];
-    [image setTemplate:[source hasSuffix:@"Template"] || [source hasPrefix:@"lioness:"]];   // the rest are shaded art; as templates they would flatten to black
+    if (toolbarGlyph) objc_setAssociatedObject(image, &kFinderToolbarGlyphKey, source, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [image setTemplate:!toolbarGlyph && ([source hasSuffix:@"Template"] || [source hasPrefix:@"lioness:"])];   // the rest are shaded art; as templates they would flatten to black
     objc_setAssociatedObject(image, kLionGlyphKey, @(selected), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (sidebarState >= 0) objc_setAssociatedObject(image, kLionSidebarStateKey, @(sidebarState), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (sidebarState >= 0) objc_setAssociatedObject(image, kLionSidebarArtworkKey, (__bridge id)lion, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CGImageRelease(lion);
     objc_setAssociatedObject(image, kLionGlyphSourceKey, source, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     @synchronized (cache) { cache[key] = image; }
     return image;
 }
+
+extern "C" NSImage *LionessFinderToolbarGlyph(NSString *name, BOOL selected) { return LionGlyph(name, NSMakeSize(16, 16), selected, true); }
 
 static NSImage *(*gOrigSymbol)(id, SEL, NSString *, NSString *);
 static NSImage *HookSymbol(id self, SEL _cmd, NSString *name, NSString *description) {
@@ -2280,6 +2440,7 @@ static NSImage *HookNamed(id self, SEL _cmd, NSString *name) {
 // Callers often mark what they got from a symbol name as a template. Shaded art flattens to a blob that way, and cached images are shared.
 static void (*gOrigSetTemplate)(NSImage *, SEL, BOOL);
 static void HookSetTemplate(NSImage *self, SEL _cmd, BOOL isTemplate) {
+    if (isTemplate && objc_getAssociatedObject(self, &kFinderToolbarGlyphKey)) return;
     NSString *source = objc_getAssociatedObject(self, kLionGlyphSourceKey);
     if (source && isTemplate && ![source hasSuffix:@"Template"] && ![source hasPrefix:@"lioness:"]) return;
     gOrigSetTemplate(self, _cmd, isTemplate);
@@ -2295,8 +2456,14 @@ static NSString *SidebarSourceForFinderItem(id item, NSString *title) {
     NSString *description = [item description];
     if ([description containsString:@"cannedSearch"]) return SIDEBAR(@"Recents");
     // fileURL is empty on these. launchURL is a file reference.
-    NSURL *reference = [item respondsToSelector:@selector(launchURL)] ? [item performSelector:@selector(launchURL)] : nil;
-    NSURL *url = reference.filePathURL;
+    NSURL *url = [item isKindOfClass:NSURL.class] ? item : nil;
+    SEL fileURL = NSSelectorFromString(@"fileURL");
+    if (!url && [item respondsToSelector:fileURL]) url = ((id (*)(id, SEL))objc_msgSend)(item, fileURL);
+    if (![url isKindOfClass:NSURL.class] || !url.isFileURL) {
+        NSURL *reference = [item respondsToSelector:@selector(launchURL)] ? [item performSelector:@selector(launchURL)] : nil;
+        url = [reference isKindOfClass:NSURL.class] ? reference : nil;
+    }
+    url = url.filePathURL;
     NSString *path = url.URLByStandardizingPath.path;
     if (path) {
         NSString *home = NSHomeDirectory();
@@ -2305,7 +2472,7 @@ static NSString *SidebarSourceForFinderItem(id item, NSString *title) {
             [home stringByAppendingPathComponent:@"Downloads"]: SIDEBAR(@"DownloadsFolder"), [home stringByAppendingPathComponent:@"Movies"]: SIDEBAR(@"MoviesFolder"),
             [home stringByAppendingPathComponent:@"Music"]: SIDEBAR(@"MusicFolder"), [home stringByAppendingPathComponent:@"Pictures"]: SIDEBAR(@"PicturesFolder"),
             @"/Applications/Utilities": SIDEBAR(@"UtilitiesFolder"), @"/System/Applications/Utilities": SIDEBAR(@"UtilitiesFolder"), @"/System/Applications": SIDEBAR(@"ApplicationsFolder") };
-        if (NSString *place = places[path]) return place;
+        if (NSString *place = places[path] ?: places[path.stringByResolvingSymlinksInPath]) return place;
         if ([path hasSuffix:@"/.Trash"]) return kLionTrashIcon;
         if ([path containsString:@"/Mobile Documents"]) return SIDEBAR(@"iCloud");
     }
@@ -2321,22 +2488,95 @@ static NSString *SidebarSourceForFinderItem(id item, NSString *title) {
     }
     // These have no file behind them.
     NSDictionary *virtuals = @{ @"AirDrop": SIDEBAR(@"AirDrop"), @"Network": SIDEBAR(@"Network"), @"Trash": kLionTrashIcon, @"iCloud Drive": SIDEBAR(@"iCloud"), @"Shared": SIDEBAR(@"Network") };
-    if (NSString *known = virtuals[title]) return known;
+    if (title) {
+        if (NSString *known = virtuals[title]) return known;
+        NSString *downloads = [NSHomeDirectory() stringByAppendingPathComponent:@"Downloads"];
+        if ([title isEqualToString:@"Downloads"] || [title isEqualToString:[[NSFileManager defaultManager] displayNameAtPath:downloads]])
+            return SIDEBAR(@"DownloadsFolder");
+    }
     if (getenv("LIONESS_DUMP")) fprintf(stderr, "SIDEBAR unknown %s: %s\n", title.UTF8String, description.UTF8String);
     return nil;
 }
-static void UpdateFinderSidebarCell(NSView *cell) {
-    NSImageView *imageView = ((NSTableCellView *)cell).imageView;
+
+static int FinderSidebarIconState(NSWindow *window, NSTableView *table) {
+    SEL appearance = sel_registerName("_hasActiveAppearanceIgnoringKeyFocus");
+    bool active = gForceActive || ([window respondsToSelector:appearance] ? ((BOOL (*)(id, SEL))objc_msgSend)(window, appearance) : WindowIsActive(window));
+    SEL primaryColor = sel_registerName("selectionShouldUsePrimaryColor");
+    bool emphasized = gForceActive || ([table respondsToSelector:primaryColor] ? ((BOOL (*)(id, SEL))objc_msgSend)(table, primaryColor)
+                                                                               : FinderSidebarUsesPrimaryColor(window, table));
+    return (active ? 1 : 0) | (emphasized ? 2 : 0);
+}
+
+static char finderSidebarArtworkLayerKey;
+static char finderSidebarImageAlphaKey;
+
+static void UpdateFinderSidebarArtwork(NSImageView *view) {
+    CGImageRef art = (__bridge CGImageRef)objc_getAssociatedObject(view.image, kLionSidebarArtworkKey);
+    CALayer *layer = objc_getAssociatedObject(view, &finderSidebarArtworkLayerKey);
+    NSNumber *alpha = objc_getAssociatedObject(view, &finderSidebarImageAlphaKey);
+    NSView *parent = view.superview;
+    while (parent && !parent.layer) parent = parent.superview;
+    if (!art || !parent) {
+        [layer removeFromSuperlayer];
+        objc_setAssociatedObject(view, &finderSidebarArtworkLayerKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (alpha) {
+            view.alphaValue = alpha.doubleValue;
+            objc_setAssociatedObject(view, &finderSidebarImageAlphaKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        return;
+    }
+    if (!alpha) {
+        alpha = @(view.alphaValue);
+        objc_setAssociatedObject(view, &finderSidebarImageAlphaKey, alpha, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (!layer) {
+        layer = [CALayer layer];
+        objc_setAssociatedObject(view, &finderSidebarArtworkLayerKey, layer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    NSSize size = view.image.size;
+    NSRect rect = NSMakeRect(floor(NSMidX(view.bounds) - size.width / 2), floor(NSMidY(view.bounds) - size.height / 2), size.width, size.height);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (layer.superlayer != parent.layer) {
+        [layer removeFromSuperlayer];
+        [parent.layer addSublayer:layer];
+    }
+    layer.frame = [parent convertRect:NSInsetRect(rect, -LIONESS_PADDING, -LIONESS_PADDING) fromView:view];
+    layer.contents = (__bridge id)art;
+    layer.contentsScale = CGImageGetWidth(art) / (size.width + 2 * LIONESS_PADDING);
+    layer.opacity = alpha.floatValue;
+    view.alphaValue = 0;
+    [CATransaction commit];
+}
+
+static bool UpdateFinderSidebarCell(NSTableCellView *cell) {
+    NSImageView *imageView = cell.imageView;
     if (!imageView) for (NSView *sub in cell.subviews) if ([sub isKindOfClass:NSImageView.class]) imageView = (NSImageView *)sub;
-    if (!imageView.image || objc_getAssociatedObject(imageView.image, kLionGlyphKey)) return;
+    if (!imageView) return true;
     NSView *view = cell;
-    while (view && ![view isKindOfClass:NSOutlineView.class]) view = view.superview;
+    NSTableRowView *rowView = nil;
+    for (; view && ![view isKindOfClass:NSOutlineView.class]; view = view.superview)
+        if ([view isKindOfClass:NSTableRowView.class]) rowView = (NSTableRowView *)view;
     NSOutlineView *outline = (NSOutlineView *)view;
     NSInteger row = outline ? [outline rowForView:cell] : -1;
-    id item = row >= 0 ? [outline itemAtRow:row] : nil;
-    NSString *source = item ? SidebarSourceForFinderItem(item, ((NSTableCellView *)cell).textField.stringValue) : nil;
-    NSImage *lion = source ? LionGlyph(source, NSMakeSize(16, 16), false) : nil;
-    if (lion) imageView.image = lion;
+    if (row < 0) return false;
+
+    NSString *source = SidebarSourceForFinderItem([outline itemAtRow:row], cell.textField.stringValue);
+    if (!source) return true;
+
+    BOOL selected = rowView.isSelected;
+    int state = FinderSidebarIconState(cell.window, outline);
+    NSImage *current = imageView.image;
+    UpdateFinderSidebarArtwork(imageView);
+    NSNumber *drawnState = objc_getAssociatedObject(current, kLionSidebarStateKey);
+    if ([source isEqual:objc_getAssociatedObject(current, kLionGlyphSourceKey)] && [objc_getAssociatedObject(current, kLionGlyphKey) boolValue] == selected &&
+        drawnState && drawnState.intValue == state)
+        return true;
+
+    NSImage *lion = LionGlyph(source, NSMakeSize(16, 16), selected, false, state);
+    if (!lion) return false;
+    imageView.image = lion;
+    return true;
 }
 
 // Sidebar rows: Lion's labels are etched, with a white shadow beneath, and a dark one when selected. The icons have theirs in the art, and swap to white when selected.
@@ -2345,18 +2585,69 @@ static bool IsInSidebar(NSView *view) {
         if ([view isKindOfClass:NSVisualEffectView.class] && ((NSVisualEffectView *)view).material == NSVisualEffectMaterialSidebar) return true;
     return false;
 }
-static void DressSidebarContent(NSView *view, bool selected) {
+
+static void StyleFinderSidebarText(NSTextField *field, bool selected, bool emphasized) {
+    bool header = [field.identifier isEqualToString:@"xSidebarHeader"];
+    if (field.currentEditor) return;
+
+    CGFloat size = header ? 11 : 13;
+    BOOL bold = header || selected;
+    NSFont *font = [NSFont fontWithName:bold ? @"LLucidaGrandeUI-Bold" : @"LLucidaGrandeUI" size:size] ?:
+                   [NSFont fontWithName:bold ? @"LucidaGrande-Bold" : @"LucidaGrande" size:size] ?:
+                   (bold ? [NSFont boldSystemFontOfSize:size] : [NSFont systemFontOfSize:size]);
+    static NSShadow *shadows[4];
+    NSUInteger index = header ? 0 : !selected ? 1 : emphasized ? 2 : 3;
+    if (!shadows[index]) {
+        NSShadow *shadow = [NSShadow new];
+        switch (index) {
+            case 0: shadow.shadowColor = [NSColor colorWithSRGBRed:1 green:1 blue:1 alpha:0.75]; break;
+            case 1: shadow.shadowColor = [NSColor colorWithSRGBRed:1 green:1 blue:1 alpha:0.5]; break;
+            case 2: shadow.shadowColor = [NSColor colorWithSRGBRed:5 / 255.0 green:90 / 255.0 blue:145 / 255.0 alpha:1]; break;
+            case 3: shadow.shadowColor = [NSColor colorWithSRGBRed:93 / 255.0 green:124 / 255.0 blue:145 / 255.0 alpha:1]; break;
+        }
+        shadow.shadowOffset = NSMakeSize(0, -1);
+        shadow.shadowBlurRadius = selected && !header ? 2 : 0;
+        shadows[index] = shadow;
+    }
+
+    if (![field.font isEqual:font]) field.font = font;
+    NSAttributedString *text = field.attributedStringValue;
+    if (!text.length) return;
+    NSRange range;
+    NSDictionary *attributes = [text attributesAtIndex:0 effectiveRange:&range];
+    NSColor *foreground = header ? nil : selected ? NSColor.whiteColor : NSColor.blackColor;
+    if (range.length == text.length && [attributes[NSFontAttributeName] isEqual:font] && attributes[NSShadowAttributeName] == shadows[index] &&
+        (!foreground || [attributes[NSForegroundColorAttributeName] isEqual:foreground]))
+        return;
+
+    NSMutableAttributedString *styled = [[text mutableCopy] autorelease];
+    NSRange all = NSMakeRange(0, styled.length);
+    [styled addAttribute:NSFontAttributeName value:font range:all];
+    [styled addAttribute:NSShadowAttributeName value:shadows[index] range:all];
+    if (foreground) [styled addAttribute:NSForegroundColorAttributeName value:foreground range:all];
+    field.attributedStringValue = styled;
+}
+
+static void DressSidebarContent(NSView *view, bool selected, bool finder, bool emphasized, int sidebarState) {
     if ([view isKindOfClass:NSImageView.class]) {
         NSImageView *imageView = (NSImageView *)view;
         NSString *source = objc_getAssociatedObject(imageView.image, kLionGlyphSourceKey);
         NSNumber *drawn = objc_getAssociatedObject(imageView.image, kLionGlyphKey);
-        if ([source hasPrefix:@"/"] && drawn.boolValue != selected) {
-            NSImage *swapped = LionGlyph(source, imageView.image.size, selected);
+        UpdateFinderSidebarArtwork(imageView);
+        NSNumber *drawnState = objc_getAssociatedObject(imageView.image, kLionSidebarStateKey);
+        bool stateChanged = finder && (!drawnState || drawnState.intValue != sidebarState);
+        if ([source hasPrefix:@"/"] && (drawn.boolValue != selected || stateChanged)) {
+            NSImage *swapped = LionGlyph(source, imageView.image.size, selected, false, sidebarState);
             if (swapped) imageView.image = swapped;
         }
         return;
     }
     if ([view isKindOfClass:NSTextField.class]) {
+        if (finder) {
+            StyleFinderSidebarText((NSTextField *)view, selected, emphasized);
+            return;
+        }
+
         view.wantsLayer = YES;
         CALayer *layer = view.layer;
         [CATransaction begin];
@@ -2368,19 +2659,58 @@ static void DressSidebarContent(NSView *view, bool selected) {
         [CATransaction commit];
         return;
     }
-    for (NSView *sub in view.subviews) DressSidebarContent(sub, selected);
+    for (NSView *sub in view.subviews) DressSidebarContent(sub, selected, finder, emphasized, sidebarState);
 }
 static void DressSidebarRow(NSTableRowView *row) {
-    if (!LionessIsReachable() || !IsInSidebar(row)) return;
+    if (!IsInSidebar(row)) return;
+
+    bool finder = IsFinder();
+    if (!finder && !LionessIsReachable()) return;
+
     bool selected = row.isSelected;
+    int sidebarState = finder ? FinderSidebarIconState(row.window, SidebarTable(row)) : -1;
+    bool emphasized = finder && selected && WindowIsActive(row.window) && FinderSidebarUsesPrimaryColor(row.window, SidebarTable(row));
     for (NSView *sub in row.subviews)
-        if (![sub isKindOfClass:NSVisualEffectView.class]) DressSidebarContent(sub, selected);
+        if (![sub isKindOfClass:NSVisualEffectView.class]) DressSidebarContent(sub, selected, finder, emphasized, sidebarState);
+}
+
+static char kFinderSidebarRetryKey;
+static void RetryFinderSidebarCell(NSTableCellView *cell, NSUInteger attempt) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((0.25 * attempt) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (cell.window && !UpdateFinderSidebarCell(cell) && attempt < 8) {
+            RetryFinderSidebarCell(cell, attempt + 1);
+        } else {
+            objc_setAssociatedObject(cell, &kFinderSidebarRetryKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    });
+}
+
+static void QueueFinderSidebarUpdate(NSTableCellView *cell) {
+    if (objc_getAssociatedObject(cell, &kFinderSidebarRetryKey)) return;
+
+    objc_setAssociatedObject(cell, &kFinderSidebarRetryKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    RetryFinderSidebarCell(cell, 0);
 }
 
 static void (*gOrigSidebarCellLayout)(NSView *, SEL);
 static void HookSidebarCellLayout(NSView *self, SEL _cmd) {
     gOrigSidebarCellLayout(self, _cmd);
-    UpdateFinderSidebarCell(self);
+    if (!UpdateFinderSidebarCell((NSTableCellView *)self)) QueueFinderSidebarUpdate((NSTableCellView *)self);
+}
+
+static void (*gOrigFinderSidebarSetImage)(NSImageView *, SEL, NSImage *);
+static void HookFinderSidebarSetImage(NSImageView *self, SEL _cmd, NSImage *image) {
+    gOrigFinderSidebarSetImage(self, _cmd, image);
+    UpdateFinderSidebarArtwork(self);
+    if (!self.window || objc_getAssociatedObject(image, kLionGlyphSourceKey)) return;
+
+    static Class sidebarCell = objc_getClass("TSidebarItemCell");
+    for (NSView *view = self.superview; view && ![view isKindOfClass:NSTableRowView.class]; view = view.superview) {
+        if ([view isKindOfClass:sidebarCell]) {
+            QueueFinderSidebarUpdate((NSTableCellView *)view);
+            break;
+        }
+    }
 }
 
 // SwiftUI's Image(systemName:) goes straight to its own symbol renderer and never asks NSImage. Its String argument arrives as two registers.
@@ -2424,7 +2754,10 @@ static void InstallGlyphs(void) {
     if (named) gOrigNamed = (NSImage *(*)(id, SEL, NSString *))method_setImplementation(named, (IMP)HookNamed);
     Override("NSImage", @selector(imageWithSymbolConfiguration:), (IMP)HookWithConfiguration, &gOrigWithConfiguration);
     Override("NSImage", @selector(setTemplate:), (IMP)HookSetTemplate, &gOrigSetTemplate);
-    if (objc_getClass("TSidebarItemCell")) Override("TSidebarItemCell", @selector(layout), (IMP)HookSidebarCellLayout, &gOrigSidebarCellLayout);
+    if (objc_getClass("TSidebarItemCell")) {
+        Override("TSidebarItemCell", @selector(layout), (IMP)HookSidebarCellLayout, &gOrigSidebarCellLayout);
+        Override("NSImageView", @selector(setImage:), (IMP)HookFinderSidebarSetImage, &gOrigFinderSidebarSetImage);
+    }
 }
 
 static void DisableBlendModes(void) {
@@ -2488,6 +2821,7 @@ static CGImageRef CreateBarArt(NSString *widget, NSString *state, CGFloat height
 
 static NSString *const kBarTitleLayer = @"lioness.barTitle";
 static NSString *const kBarLayer = @"lioness.bar";
+static NSString *const kBarHairlineLayer = @"lioness.bar.hairline";
 
 // A selection has no view behind it and is a title's height. Everything of its own goes, and Lion's art runs the full height of the bar.
 static NSHashTable *gBarBackdrops;
@@ -2516,14 +2850,46 @@ static bool LooksLikeBarSelection(CALayer *layer) {
 // beside it at its final size, and leaves when it does.
 static NSMapTable *gBarSelections;   // selection -> Lion's layer
 
+static constexpr CGFloat kNativeMenuTitleExtra = 20.0;
+static constexpr CGFloat kMenuTitleExtra = 18.0;
+static constexpr CGFloat kCondensedMenuTitleExtra = 10.0;
+static constexpr CGFloat kAppleMenuTitleWidth = 17.0;
+static bool gUsesMountainLionTitleLayout;
+
+static bool isAppleMenuTitleView(NSView *view) {
+    NSRect frame = view.frame;
+    return IsNamed(view, "AppMenuItemView") && frame.origin.x < 48.0 && frame.size.width >= 12.0 && frame.size.width < 56.0 && frame.size.height >= 12.0;
+}
+
 static void UpdateBarSelectionFrame(CALayer *title, CALayer *selection, CALayer *parent, CALayer *barLayer) {
     CGRect bar = [barLayer convertRect:barLayer.bounds toLayer:parent];
     id owner = parent.delegate;
     // The agent's own selection runs 14 points past each side of a title. A status item's container already has its margins.
-    CGFloat x = 0, width = parent.bounds.size.width;
-    if (IsNamed(owner, "AppMenuItemView")) { x = -14; width += 28; }
-    else if (!IsNamed(owner, "SceneHostDisplayItemContainerView")) { x = selection.frame.origin.x; width = selection.frame.size.width; }
-    title.frame = CGRectMake(x, bar.origin.y, width, bar.size.height);
+    CGRect item = selection.frame;
+    NSView *appTitle = nil;
+    if (IsNamed(owner, "AppMenuItemView")) {
+        appTitle = owner;
+        item = parent.bounds;
+    } else if (IsNamed(owner, "SceneHostDisplayItemContainerView")) {
+        item = parent.bounds;
+    } else if (IsNamed(owner, "AppMenuItemContainerView") && !CGRectIsEmpty(item)) {
+        CGFloat selectionCenter = CGRectGetMidX(item);
+        for (NSView *view in [(NSView *)owner subviews]) {
+            if (!IsNamed(view, "AppMenuItemView") || !view.layer) continue;
+            CGRect bounds = [parent convertRect:view.layer.bounds fromLayer:view.layer];
+            if (selectionCenter < CGRectGetMinX(bounds) || selectionCenter >= CGRectGetMaxX(bounds)) continue;
+            item = bounds;
+            appTitle = view;
+            break;
+        }
+    }
+    if (appTitle) {
+        CGFloat titleExtra = gUsesMountainLionTitleLayout ? kMenuTitleExtra : kNativeMenuTitleExtra;
+        item.origin.x -= titleExtra / 2.0;
+        item.size.width += kMenuTitleExtra;
+        if (gUsesMountainLionTitleLayout && isAppleMenuTitleView(appTitle)) item.size.width = kAppleMenuTitleWidth + kMenuTitleExtra;
+    }
+    title.frame = CGRectMake(item.origin.x, bar.origin.y, item.size.width, bar.size.height);
 }
 
 static void DressBarSelection(CALayer *selection, CALayer *barLayer, CGFloat barHeight, uint32_t scale) {
@@ -2599,47 +2965,80 @@ static bool SkylightAugmentorIsActive(void) {
 
 static NSString *const kBarAppleLayer = @"lioness.bar.apple";
 
+static CGImageRef loadMountainLionArt(uint32_t artID, uint16_t targetWidth, uint16_t targetHeight) {
+    NSData *artFile =
+        [NSData dataWithContentsOfFile:@"/Library/Lioness/ml-root/System/Library/PrivateFrameworks/CoreUI.framework/Versions/A/Resources/SArtFile.bin"];
+    if (artFile.length < 16) return NULL;
+
+    const uint8_t *bytes = (const uint8_t *)artFile.bytes;
+    uint16_t version = 0, imageCount = 0;
+    uint32_t dataOffset = 0;
+    memcpy(&version, bytes, sizeof(version));
+    memcpy(&imageCount, bytes + 2, sizeof(imageCount));
+    memcpy(&dataOffset, bytes + 4, sizeof(dataOffset));
+    if (version != 2) return NULL;
+
+    uint32_t imageIndex = artID - 0x4e20;
+    size_t indexOffset = 8 + (size_t)imageIndex * sizeof(uint32_t);
+    if (imageIndex >= imageCount || indexOffset + sizeof(uint32_t) > artFile.length) return NULL;
+
+    uint32_t imageOffset = 0;
+    memcpy(&imageOffset, bytes + indexOffset, sizeof(imageOffset));
+    if ((size_t)imageOffset + 4 > artFile.length) return NULL;
+
+    uint16_t variantCount = 0;
+    memcpy(&variantCount, bytes + imageOffset + 2, sizeof(variantCount));
+    for (uint16_t index = 0; index < variantCount; index++) {
+        size_t variantOffset = (size_t)imageOffset + 4 + (size_t)index * 12;
+        if (variantOffset + 12 > artFile.length) break;
+
+        uint16_t width = 0, height = 0;
+        uint32_t length = 0, relativeOffset = 0;
+
+        memcpy(&width, bytes + variantOffset, sizeof(width));
+        memcpy(&height, bytes + variantOffset + 2, sizeof(height));
+        memcpy(&length, bytes + variantOffset + 4, sizeof(length));
+        memcpy(&relativeOffset, bytes + variantOffset + 8, sizeof(relativeOffset));
+
+        if (width != targetWidth || height != targetHeight || length != (uint32_t)width * height * 4) continue;
+
+        size_t pixelOffset = (size_t)dataOffset + relativeOffset;
+        if (pixelOffset + length > artFile.length) continue;
+
+        NSData *pixels = [NSData dataWithBytes:bytes + pixelOffset length:length];
+        CGDataProviderRef provider = CGDataProviderCreateWithCFData((CFDataRef)pixels);
+        CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
+
+        constexpr auto bitmapInfo = static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedFirst) | kCGBitmapByteOrder32Little;
+        CGImageRef image = CGImageCreate(width, height, 8, 32, width * 4, colorSpace, bitmapInfo, provider, NULL, true, kCGRenderingIntentDefault);
+
+        CGColorSpaceRelease(colorSpace);
+        CGDataProviderRelease(provider);
+        return image;
+    }
+    return NULL;
+}
+
 // Loads Mountain Lion's authentic 3D glossy Apple logos (0x4e2b normal, 0x4e2c pressed, 44x44 @ 2x)
 // directly from ml-root's SArtFile.bin.
 static CGImageRef LoadMLAppleLogo(bool pressed) {
     static CGImageRef sNormal, sPressed;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        NSData *sart = [NSData dataWithContentsOfFile:@"/Library/Lioness/ml-root/System/Library/PrivateFrameworks/CoreUI.framework/Versions/A/Resources/SArtFile.bin"];
-        if (sart.length < 16) return;
-        const uint8_t *buf = (const uint8_t *)sart.bytes;
-        uint16_t ver = 0, cnt = 0; uint32_t dataOff = 0;
-        memcpy(&ver, buf, 2); memcpy(&cnt, buf + 2, 2); memcpy(&dataOff, buf + 4, 4);
-        if (ver != 2) return;
-        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-        uint32_t ids[2] = { 0x4e2b, 0x4e2c };
-        CGImageRef *dst[2] = { &sNormal, &sPressed };
-        for (int k = 0; k < 2; k++) {
-            uint32_t idx = ids[k] - 0x4e20;
-            if (idx >= cnt || 8 + (idx + 1) * 4 > sart.length) continue;
-            uint32_t imgOff = 0; memcpy(&imgOff, buf + 8 + idx * 4, 4);
-            if (imgOff + 4 > sart.length) continue;
-            uint16_t ecnt = 0; memcpy(&ecnt, buf + imgOff + 2, 2);
-            for (uint16_t e = 0; e < ecnt; e++) {
-                size_t eo = imgOff + 4 + (size_t)e * 12;
-                if (eo + 12 > sart.length) break;
-                uint16_t w = 0, h = 0; uint32_t len = 0, rel = 0;
-                memcpy(&w, buf + eo, 2); memcpy(&h, buf + eo + 2, 2);
-                memcpy(&len, buf + eo + 4, 4); memcpy(&rel, buf + eo + 8, 4);
-                if (w == 44 && h == 44 && len == 44 * 44 * 4 && (size_t)dataOff + rel + len <= sart.length) {
-                    NSData *copy = [NSData dataWithBytes:buf + dataOff + rel length:len];
-                    CGDataProviderRef dp = CGDataProviderCreateWithCFData((CFDataRef)copy);
-                    *dst[k] = CGImageCreate(44, 44, 8, 32, 44 * 4, cs,
-                                            kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little,
-                                            dp, NULL, true, kCGRenderingIntentDefault);
-                    CGDataProviderRelease(dp);
-                    break;
-                }
-            }
-        }
-        CGColorSpaceRelease(cs);
+        sNormal = loadMountainLionArt(0x4e2b, 44, 44);
+        sPressed = loadMountainLionArt(0x4e2c, 44, 44);
     });
     return pressed ? sPressed : sNormal;
+}
+
+static CGImageRef LoadMLMenuBarVeil(uint32_t scale) {
+    static CGImageRef standardArt, retinaArt;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        standardArt = loadMountainLionArt(0x4e50, 1, 21);
+        retinaArt = loadMountainLionArt(0x4e50, 2, 42);
+    });
+    return scale >= 2 ? retinaArt : standardArt;
 }
 
 static bool DressMenuBarWindow(NSWindow *window) {
@@ -2653,29 +3052,48 @@ static bool DressMenuBarWindow(NSWindow *window) {
     // Its own layer, as the frame view paints over contents set on its layer.
     // When skylightaugmentord is active, WindowServer itself renders the live-blurred Mountain Lion
     // SArtFile.bin translucent bar + 1px bottom hairline + 8pt drop shadow behind this window.
-    CALayer *bar = nil;
-    for (CALayer *sub in frame.layer.sublayers) if ([sub.name isEqual:kBarLayer]) bar = sub;
+    CALayer *bar = nil, *hairline = nil;
+    for (CALayer *sub in frame.layer.sublayers) {
+        if ([sub.name isEqual:kBarLayer])
+            bar = sub;
+        else if ([sub.name isEqual:kBarHairlineLayer])
+            hairline = sub;
+    }
     if (wsAugmented) {
         if (bar) bar.hidden = YES;
+        if (hairline) hairline.hidden = YES;
         if (window.hasShadow) window.hasShadow = NO;
     } else {
         if (!bar) {
             bar = [CALayer layer];
             bar.name = kBarLayer;
-            bar.actions = @{ @"bounds": NSNull.null, @"position": NSNull.null, @"contents": NSNull.null };
+            bar.actions = @{@"bounds" : NSNull.null, @"position" : NSNull.null, @"contents" : NSNull.null, @"contentsCenter" : NSNull.null};
             [frame.layer insertSublayer:bar atIndex:0];
         }
+        if (!hairline) {
+            hairline = [CALayer layer];
+            hairline.name = kBarHairlineLayer;
+            hairline.actions = @{@"bounds" : NSNull.null, @"position" : NSNull.null, @"backgroundColor" : NSNull.null};
+            hairline.backgroundColor = [NSColor colorWithWhite:0.0 alpha:0.45].CGColor;
+            [frame.layer insertSublayer:hairline above:bar];
+        }
         bar.hidden = NO;
-        bar.frame = frame.layer.bounds;
+        hairline.hidden = NO;
+        BOOL flipped = frame.layer.isGeometryFlipped;
+        CGRect bounds = frame.layer.bounds;
+        CGFloat hairlineHeight = 1.0 / scale;
+        CGFloat veilHeight = MAX(0.0, bounds.size.height - hairlineHeight);
+        CGFloat veilY = flipped ? 0.0 : hairlineHeight;
+        CGFloat hairlineY = flipped ? veilHeight : 0.0;
+        bar.frame = CGRectMake(0, veilY, bounds.size.width, veilHeight);
+        hairline.frame = CGRectMake(0, hairlineY, bounds.size.width, hairlineHeight);
+
+        CGImageRef art = LoadMLMenuBarVeil(scale);
         static char barKey;
         NSNumber *dressed = objc_getAssociatedObject(window, &barKey);
-        if (dressed.doubleValue != height * scale) {
-            CGImageRef art = CreateBarArt(@"kCUIWidgetMenuBar", @"normal", height, scale);
-            if (art) {
-                SetContents(bar, art, scale, CGRectMake(0.49, 0, 0.02, 1));
-                CGImageRelease(art);
-                objc_setAssociatedObject(window, &barKey, @(height * scale), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            }
+        if (art && dressed.doubleValue != height * scale) {
+            SetContents(bar, art, scale, CGRectMake(0.5, 0, 0.01, 1));
+            objc_setAssociatedObject(window, &barKey, @(height * scale), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
     }
     FindBarSelections(frame.layer, frame.layer, height, scale, 0);
@@ -2720,8 +3138,7 @@ static bool DressMenuBarWindow(NSWindow *window) {
     CGFloat minX = 1e9;
     for (NSView *view in itemViews) {
         NSRect f = view.frame;
-        if (IsNamed(view, "AppMenuItemView") && f.size.width >= 12.0 && f.size.height >= 12.0 &&
-            f.origin.x < minX && f.origin.x < 48.0 && f.size.width < 56.0) {
+        if (isAppleMenuTitleView(view) && f.origin.x < minX) {
             minX = f.origin.x;
             appleView = view;
         }
@@ -2766,8 +3183,10 @@ static bool DressMenuBarWindow(NSWindow *window) {
                     [view.layer addSublayer:al];
                 }
                 CGRect vb = view.layer.bounds;
-                CGFloat sz = 21.0;
-                al.frame = CGRectMake(floor((vb.size.width - sz) * 0.5), floor((vb.size.height - sz) * 0.5), sz, sz);
+                CGFloat sz = 22.0;
+                CGFloat x = floor((vb.size.width - sz) * 0.5);
+                if (gUsesMountainLionTitleLayout) x -= 1.0;
+                al.frame = CGRectMake(x, floor((vb.size.height - sz) * 0.5), sz, sz);
                 al.contents = (id)logo;
                 al.hidden = NO;
                 // 0x4e2b / 0x4e2c already contain Mountain Lion's exact normal/pressed 3D shading.
@@ -2788,9 +3207,9 @@ static bool DressMenuBarWindow(NSWindow *window) {
             }
             invert = onDark;
             view.layer.shadowColor = NSColor.whiteColor.CGColor;
-            view.layer.shadowOpacity = onDark ? 0 : 0.55f;
+            view.layer.shadowOpacity = onDark ? 0 : 0.25f;
             view.layer.shadowRadius = 0;
-            view.layer.shadowOffset = CGSizeMake(0, -1);
+            view.layer.shadowOffset = CGSizeMake(0, 1);
         } else if (IsNamed(view, "SceneHostDisplayItemContainerView")) {
             NSAppearance *itemApp = view.appearance ?: hit.appearance ?: window.appearance ?: window.effectiveAppearance;
             bool statusIsWhite = [itemApp.name containsString:@"Dark"];
@@ -2922,16 +3341,19 @@ static void (*gOrigStatusButtonTitle)(NSButton *, SEL, NSString *);
 static void HookStatusButtonTitle(NSButton *self, SEL _cmd, NSString *title) {
     gOrigStatusButtonTitle(self, _cmd, title);
     if (title.length) {
+        NSFont *font = [NSFont menuBarFontOfSize:14.0];
+        if (!font) font = [NSFont fontWithName:@"LucidaGrande" size:14.0] ?: self.font;
         NSAppearance *app = self.window.appearance ?: self.effectiveAppearance;
         bool dark = [app.name containsString:@"Dark"];
         NSColor *fg = dark ? NSColor.whiteColor : NSColor.blackColor;
-        self.attributedTitle = [[[NSAttributedString alloc] initWithString:title attributes:@{ NSForegroundColorAttributeName: fg, NSFontAttributeName: self.font ?: [NSFont menuBarFontOfSize:0] }] autorelease];
+        self.attributedTitle = [[[NSAttributedString alloc] initWithString:title
+                                                                attributes:@{NSForegroundColorAttributeName : fg, NSFontAttributeName : font}] autorelease];
     }
 }
 
 // Keep ControlCenter & NotificationCenter aligned with skylightaugmentord's compact 24pt menu bar
 // even on notched displays where hardware safeAreaInsets.top is 38pt.
-static const CGFloat kCompactMenuBarHeight = 24.0;
+static const CGFloat kCompactMenuBarHeight = 22.0;
 static NSEdgeInsets (*gOrigScreenSafeArea)(NSScreen *, SEL);
 static NSEdgeInsets HookScreenSafeArea(NSScreen *self, SEL _cmd) {
     NSEdgeInsets r = gOrigScreenSafeArea(self, _cmd);
@@ -2950,24 +3372,19 @@ static NSRect HookScreenVisibleFrame(NSScreen *self, SEL _cmd) {
     }
     return vf;
 }
+
+static NSRect compactMenuBarArea(NSScreen *screen, NSRect area) {
+    if (SkylightAugmentorIsActive() && NSHeight(area) > kCompactMenuBarHeight) {
+        area.origin.y = NSMaxY(screen.frame) - kCompactMenuBarHeight;
+        area.size.height = kCompactMenuBarHeight;
+    }
+    return area;
+}
+
 static NSRect (*gOrigScreenAuxLeft)(NSScreen *, SEL);
-static NSRect HookScreenAuxLeft(NSScreen *self, SEL _cmd) {
-    NSRect r = gOrigScreenAuxLeft(self, _cmd);
-    if (SkylightAugmentorIsActive() && r.size.height > kCompactMenuBarHeight) {
-        r.origin.y = NSMaxY(self.frame) - kCompactMenuBarHeight;
-        r.size.height = kCompactMenuBarHeight;
-    }
-    return r;
-}
+static NSRect HookScreenAuxLeft(NSScreen *self, SEL _cmd) { return compactMenuBarArea(self, gOrigScreenAuxLeft(self, _cmd)); }
 static NSRect (*gOrigScreenAuxRight)(NSScreen *, SEL);
-static NSRect HookScreenAuxRight(NSScreen *self, SEL _cmd) {
-    NSRect r = gOrigScreenAuxRight(self, _cmd);
-    if (SkylightAugmentorIsActive() && r.size.height > kCompactMenuBarHeight) {
-        r.origin.y = NSMaxY(self.frame) - kCompactMenuBarHeight;
-        r.size.height = kCompactMenuBarHeight;
-    }
-    return r;
-}
+static NSRect HookScreenAuxRight(NSScreen *self, SEL _cmd) { return compactMenuBarArea(self, gOrigScreenAuxRight(self, _cmd)); }
 static CGFloat (*gOrigScreenRevealedMBH)(NSScreen *, SEL);
 static CGFloat HookScreenRevealedMBH(NSScreen *self, SEL _cmd) {
     CGFloat h = gOrigScreenRevealedMBH(self, _cmd);
@@ -2975,7 +3392,315 @@ static CGFloat HookScreenRevealedMBH(NSScreen *self, SEL _cmd) {
     return h;
 }
 
+static int32_t menuTitleExtra(int16_t *extra, uint8_t condensed) {
+    if (!extra) return paramErr;
+    *extra = static_cast<int16_t>(condensed ? kCondensedMenuTitleExtra : kMenuTitleExtra);
+    return noErr;
+}
+
+static int32_t appleMenuTitleWidth(int16_t *width) {
+    if (!width) return paramErr;
+    *width = static_cast<int16_t>(kAppleMenuTitleWidth);
+    return noErr;
+}
+
+static const mach_header_64 *menuBarAgentHeader() {
+    const uint32_t imageCount = _dyld_image_count();
+    for (uint32_t index = 0; index < imageCount; ++index) {
+        const auto *image = reinterpret_cast<const mach_header_64 *>(_dyld_get_image_header(index));
+        if (image && image->magic == MH_MAGIC_64 && image->cputype == CPU_TYPE_ARM64 && image->filetype == MH_EXECUTE) return image;
+    }
+    return nullptr;
+}
+
+static bool supportsMenuBarTitleLayout(const mach_header_64 *header) {
+    constexpr uint8_t supportedUUID[] = {
+        0x62, 0x0d, 0x25, 0x3b, 0x62, 0xa4, 0x3c, 0x87, 0x88, 0xbf, 0xbd, 0x22, 0x0d, 0x00, 0x6c, 0xae,
+    };
+    const auto *command = reinterpret_cast<const load_command *>(header + 1);
+    for (uint32_t index = 0; index < header->ncmds; ++index) {
+        if (command->cmd == LC_UUID) {
+            const auto *uuid = reinterpret_cast<const uuid_command *>(command);
+            return memcmp(uuid->uuid, supportedUUID, sizeof(supportedUUID)) == 0;
+        }
+        command = reinterpret_cast<const load_command *>(reinterpret_cast<const uint8_t *>(command) + command->cmdsize);
+    }
+    return false;
+}
+
+static constexpr uint32_t moveSpacingToRegister(double spacing, uint32_t reg) {
+    uint32_t highBits = static_cast<uint32_t>(std::bit_cast<uint64_t>(spacing) >> 48);
+    return 0xd2e00000 | (highBits << 5) | reg;
+}
+
+static bool installMenuBarTitleLayout() {
+    const auto *header = menuBarAgentHeader();
+    if (!header || !supportsMenuBarTitleLayout(header)) {
+        os_log(OS_LOG_DEFAULT, "Lioness: unsupported MenuBarAgent executable for title layout");
+        return false;
+    }
+
+    unsigned long textSize = 0;
+    const auto *text = getsectiondata(header, "__TEXT", "__text", &textSize);
+    if (!text) return false;
+
+    constexpr uint32_t nativeSpacingX8 = moveSpacingToRegister(kNativeMenuTitleExtra, 8);
+    constexpr uint32_t nativeSpacingX9 = moveSpacingToRegister(kNativeMenuTitleExtra, 9);
+    constexpr uint32_t regularSpacingX8 = moveSpacingToRegister(kMenuTitleExtra, 8);
+    constexpr uint32_t regularSpacingX9 = moveSpacingToRegister(kMenuTitleExtra, 9);
+    constexpr uint32_t condensedSpacingX8 = moveSpacingToRegister(kCondensedMenuTitleExtra, 8);
+    constexpr uint32_t appleSpacingX8 = moveSpacingToRegister(15.0, 8);
+    constexpr uint32_t nativeLeadingEdgeD0 = 0x1e669000;
+    constexpr uint32_t leadingEdgeD0 = 0x1e667000;
+    constexpr uint32_t nativeTrailingEdgeD0 = 0x1e769000;
+    constexpr uint32_t trailingEdgeD0 = 0x9e6703e0;
+    constexpr uint32_t appleSpacingD0 = 0x1e65d000;
+    constexpr uint32_t moveTextWidth = 0x4ea81d00;
+    constexpr uint32_t roundTextWidthUp = 0x1e64c100;
+    struct InstructionChange {
+        size_t offset;
+        uint32_t oldInstruction;
+        uint32_t newInstruction;
+    };
+    constexpr InstructionChange changes[] = {
+        {0x02c938, nativeSpacingX8, regularSpacingX8},  {0x02d558, nativeSpacingX8, regularSpacingX8},    {0x0410e8, moveTextWidth, roundTextWidthUp},
+        {0x2332cc, nativeSpacingX9, regularSpacingX9},  {0x2334d4, nativeSpacingX9, regularSpacingX9},    {0x272310, nativeSpacingX9, regularSpacingX9},
+        {0x2768e8, nativeSpacingX9, regularSpacingX9},  {0x276a28, nativeSpacingX9, regularSpacingX9},    {0x2819b8, nativeSpacingX9, regularSpacingX9},
+        {0x292544, nativeSpacingX8, regularSpacingX8},  {0x292594, nativeSpacingX8, condensedSpacingX8},  {0x2925f0, nativeSpacingX8, regularSpacingX8},
+        {0x299104, nativeSpacingX8, appleSpacingX8},    {0x2a3108, nativeLeadingEdgeD0, leadingEdgeD0},   {0x2a3630, nativeLeadingEdgeD0, appleSpacingD0},
+        {0x2a38c0, nativeLeadingEdgeD0, leadingEdgeD0}, {0x2a3e98, nativeTrailingEdgeD0, trailingEdgeD0}, {0x2ab4c4, nativeSpacingX8, appleSpacingX8},
+        {0x2c1c08, nativeSpacingX9, regularSpacingX9},
+    };
+
+    const auto *base = reinterpret_cast<const uint8_t *>(header);
+    const size_t textOffset = static_cast<size_t>(text - base);
+    for (const auto &change : changes) {
+        if (change.offset >= textOffset && change.offset + sizeof(uint32_t) <= textOffset + textSize &&
+            *reinterpret_cast<const uint32_t *>(base + change.offset) == change.oldInstruction)
+            continue;
+        os_log(OS_LOG_DEFAULT, "Lioness: MenuBarAgent title layout instruction mismatch at %{public}zx", change.offset);
+        return false;
+    }
+
+    auto writeInstruction = [base](size_t offset, uint32_t instruction) {
+        auto *address = const_cast<uint8_t *>(base + offset);
+        return DobbyCodePatch(address, reinterpret_cast<uint8_t *>(&instruction), sizeof(instruction)) == 0;
+    };
+    for (const auto &change : changes) {
+        if (writeInstruction(change.offset, change.newInstruction)) continue;
+        os_log(OS_LOG_DEFAULT, "Lioness: MenuBarAgent title layout write failed at %{public}zx", change.offset);
+        for (auto previous = &change; previous != changes;) {
+            --previous;
+            writeInstruction(previous->offset, previous->oldInstruction);
+        }
+        return false;
+    }
+    os_log(OS_LOG_DEFAULT, "Lioness: Mountain Lion menu title layout enabled");
+    return true;
+}
+
+struct SwiftMetadata {
+    const uintptr_t *type;
+    uintptr_t state;
+};
+
+static void __attribute__((swiftcall)) activateControlCenterItem(void *__attribute__((swift_context)));
+using ControlCenterAction = decltype(&activateControlCenterItem);
+using SwiftMetadataAccessor = SwiftMetadata(__attribute__((swiftcall)) *)(uintptr_t);
+using SwiftStringBridge = NSString *(__attribute__((swiftcall)) *)(uintptr_t, void *);
+
+static ControlCenterAction originalControlCenterActivate;
+static ControlCenterAction originalControlCenterInvalidate;
+static SwiftStringBridge bridgeControlCenterIdentifier;
+static ptrdiff_t controlCenterIdentifierOffset;
+static NSMutableDictionary<NSValue *, NSString *> *activeControlCenterExtras;
+
+static void publishControlCenterExtrasLocked() {
+    NSString *names = [activeControlCenterExtras.allValues componentsJoinedByString:@","];
+    [NSDistributedNotificationCenter.defaultCenter postNotificationName:menuExtrasVisibilityChanged object:names userInfo:nil deliverImmediately:YES];
+}
+
+static NSString *controlCenterIdentifier(void *assertion) {
+    const auto *identifier = reinterpret_cast<const uintptr_t *>(static_cast<const char *>(assertion) + controlCenterIdentifierOffset);
+    return [bridgeControlCenterIdentifier(identifier[0], reinterpret_cast<void *>(identifier[1])) autorelease];
+}
+
+static NSString *controlCenterExtraName(NSString *identifier) {
+    if ([identifier hasPrefix:@"module:"]) identifier = [identifier substringFromIndex:7];
+    return @{
+        @"Clock" : @"clock",
+        @"Battery" : @"battery",
+        @"Sound" : @"volume",
+        @"WiFi" : @"wifi",
+        @"Bluetooth" : @"bluetooth",
+        @"Display" : @"displays",
+        @"TimeMachine" : @"timemachine"
+    }[identifier ?: @""];
+}
+
+static void __attribute__((swiftcall)) activateControlCenterItem(void *__attribute__((swift_context)) assertion) {
+    NSString *identifier = controlCenterIdentifier(assertion);
+    TRACE("Control Center item %{public}@", identifier);
+    if ([identifier isEqualToString:@"module:BentoBox-0"] || [identifier isEqualToString:@"BentoBox-0"]) return;
+    NSString *name = controlCenterExtraName(identifier);
+    if (!name) {
+        originalControlCenterActivate(assertion);
+        return;
+    }
+    @synchronized(activeControlCenterExtras) {
+        NSValue *token = [NSValue valueWithPointer:assertion];
+        if ([activeControlCenterExtras[token] isEqualToString:name]) return;
+        activeControlCenterExtras[token] = name;
+        publishControlCenterExtrasLocked();
+    }
+}
+
+static void __attribute__((swiftcall)) invalidateControlCenterItem(void *__attribute__((swift_context)) assertion) {
+    @synchronized(activeControlCenterExtras) {
+        NSValue *token = [NSValue valueWithPointer:assertion];
+        if (activeControlCenterExtras[token]) {
+            [activeControlCenterExtras removeObjectForKey:token];
+            publishControlCenterExtrasLocked();
+        }
+    }
+    originalControlCenterInvalidate(assertion);
+}
+
+static ptrdiff_t controlCenterPersistenceOffset() {
+    Class assertion = NSClassFromString(@"MenuBarClient.MBControlCenterItemAssertion");
+    Ivar configuration = class_getInstanceVariable(assertion, "configuration");
+    auto accessor = reinterpret_cast<SwiftMetadataAccessor>(dlsym(RTLD_DEFAULT, "$s13MenuBarClient32MBControlCenterItemConfigurationVMa"));
+    if (!configuration || !accessor) return 0;
+    const uintptr_t *type = accessor(0).type;
+    const auto *descriptor = ptrauth_strip(reinterpret_cast<const int32_t *>(type[1]), ptrauth_key_process_independent_data);
+    const auto *fields = reinterpret_cast<const int32_t *>(reinterpret_cast<const char *>(&descriptor[4]) + descriptor[4]);
+    const auto *offsets = reinterpret_cast<const uint32_t *>(&type[descriptor[6]]);
+    for (int32_t index = 0; index < descriptor[5]; index++) {
+        const int32_t *field = &fields[4 + 3 * index];
+        const char *name = reinterpret_cast<const char *>(&field[2]) + field[2];
+        if (strcmp(name, "persistenceID")) continue;
+        const char *fieldType = reinterpret_cast<const char *>(&field[1]) + field[1];
+        if (strcmp(fieldType, "SS")) return 0;
+        return ivar_getOffset(configuration) + offsets[index];
+    }
+    return 0;
+}
+
+@protocol LionessNotificationCenterMenu
+- (void)ncMenuMouseDown;
+@end
+
+static void toggleNativeNotificationCenter() {
+    static NSXPCConnection *connection;
+    if (!connection) {
+        connection = [[NSXPCConnection alloc] initWithMachServiceName:@"com.apple.notificationcenterui.menu" options:0];
+        connection.remoteObjectInterface = [NSXPCInterface interfaceWithProtocol:@protocol(LionessNotificationCenterMenu)];
+        connection.invalidationHandler = ^{
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [connection release];
+                connection = nil;
+            });
+        };
+        [connection resume];
+    }
+    id<LionessNotificationCenterMenu> proxy = [connection remoteObjectProxyWithErrorHandler:^(NSError *error) {
+        os_log_error(OS_LOG_DEFAULT, "Lioness: Notification Center action failed: %{public}@", error);
+    }];
+    [proxy ncMenuMouseDown];
+}
+
+static void installSystemExtraVisibility() {
+    if (!IsControlCenterProcess()) return;
+    if (![[NSFileManager defaultManager] fileExistsAtPath:@"/Library/LaunchAgents/com.lioness.menu-extras.plist"]) return;
+    [NSDistributedNotificationCenter.defaultCenter addObserverForName:notificationCenterToggle
+                                                               object:nil
+                                                                queue:NSOperationQueue.mainQueue
+                                                           usingBlock:^(NSNotification *) {
+                                                               toggleNativeNotificationCenter();
+                                                           }];
+    controlCenterIdentifierOffset = controlCenterPersistenceOffset();
+    bridgeControlCenterIdentifier = reinterpret_cast<SwiftStringBridge>(dlsym(RTLD_DEFAULT, "$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF"));
+    void *activate = dlsym(RTLD_DEFAULT, "$s13MenuBarClient28MBControlCenterItemAssertionC8activateyyF");
+    void *invalidate = dlsym(RTLD_DEFAULT, "$s13MenuBarClient28MBControlCenterItemAssertionC10invalidateyyF");
+    if (!controlCenterIdentifierOffset || !bridgeControlCenterIdentifier || !activate || !invalidate) return;
+    activeControlCenterExtras = [NSMutableDictionary new];
+    if (DobbyHook(invalidate, (void *)invalidateControlCenterItem, (void **)&originalControlCenterInvalidate) != 0 ||
+        DobbyHook(activate, (void *)activateControlCenterItem, (void **)&originalControlCenterActivate) != 0)
+        return;
+    [NSDistributedNotificationCenter.defaultCenter addObserverForName:menuExtrasVisibilityRequest
+                                                               object:nil
+                                                                queue:nil
+                                                           usingBlock:^(NSNotification *) {
+                                                               @synchronized(activeControlCenterExtras) {
+                                                                   publishControlCenterExtrasLocked();
+                                                               }
+                                                           }];
+}
+
+static void (*originalDecodeStatusItem)(id, SEL, id);
+
+static void decodeStatusItem(id delegate, SEL selector, id host) {
+    SEL getIdentifier = sel_registerName("persistentIdentifier");
+    NSString *identifier = [host respondsToSelector:getIdentifier] ? ((id (*)(id, SEL))objc_msgSend)(host, getIdentifier) : nil;
+    TRACE("Menu bar status item %{public}@", identifier);
+    SEL setVisibility = sel_registerName("set_clientRequestsVisibility:");
+    if ([identifier isEqualToString:@"com.apple.menuextra.TimeMachine"] && [host respondsToSelector:setVisibility])
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(host, setVisibility, NO);
+    originalDecodeStatusItem(delegate, selector, host);
+}
+
+static void installLegacyExtraVisibility() {
+    if (![[NSFileManager defaultManager] fileExistsAtPath:@"/Library/LaunchAgents/com.lioness.menu-extras.plist"]) return;
+    Override("_TtC11MenuBarCoreP33_292D4FCF4ED9F1C4B6413E79D3237A3127StatusItemHostDelegateProxy", sel_registerName("didCompleteDecodingClientState:"),
+             (IMP)decodeStatusItem, &originalDecodeStatusItem);
+}
+
+struct StatusItemOrder {
+    NSInteger offset;
+    uint8_t kind;
+};
+
+static StatusItemOrder __attribute__((swiftcall)) statusItemOrder(void *__attribute__((swift_context)));
+static decltype(&statusItemOrder) originalStatusItemOrder;
+static Ivar statusItemSourceHost;
+
+static StatusItemOrder __attribute__((swiftcall)) statusItemOrder(void *__attribute__((swift_context)) item) {
+    id host = object_getIvar((id)item, statusItemSourceHost);
+    SEL getBundle = sel_registerName("bundleIdentifier");
+    if (![host respondsToSelector:getBundle]) return originalStatusItemOrder(item);
+
+    NSString *bundle = ((id (*)(id, SEL))objc_msgSend)(host, getBundle);
+    constexpr uint8_t systemTrailing = 4;
+    if ([bundle isEqualToString:@"com.apple.campo"] || [bundle isEqualToString:@"com.apple.Spotlight"]) return {2, systemTrailing};
+
+    SEL getIdentifier = sel_registerName("persistentIdentifier");
+    if ([bundle isEqualToString:@"com.lioness.menu-extras"] && [host respondsToSelector:getIdentifier]) {
+        NSString *identifier = ((id (*)(id, SEL))objc_msgSend)(host, getIdentifier);
+        if ([identifier isEqualToString:@"Lioness.notificationCenterSpacer"]) return {0, systemTrailing};
+        if ([identifier isEqualToString:@"Lioness.notificationCenter"]) return {1, systemTrailing};
+        if ([identifier hasPrefix:@"Lioness."]) {
+            NSUInteger index = [menuExtraNames() indexOfObject:[identifier substringFromIndex:8]];
+            if (index != NSNotFound) return {static_cast<NSInteger>(index) + 3, systemTrailing};
+        }
+    }
+    return originalStatusItemOrder(item);
+}
+
+static void installStatusItemOrder() {
+    const auto *header = menuBarAgentHeader();
+    if (!header || !supportsMenuBarTitleLayout(header)) return;
+    statusItemSourceHost = class_getInstanceVariable(NSClassFromString(@"MenuBarCore.StatusItemHost"), "sourceHost");
+    if (!statusItemSourceHost) return;
+    constexpr size_t orderGetterOffset = 0x2e22f4;
+    auto *getter = const_cast<uint8_t *>(reinterpret_cast<const uint8_t *>(header) + orderGetterOffset);
+    DobbyHook(getter, (void *)statusItemOrder, (void **)&originalStatusItemOrder);
+}
+
 static void InstallMenuBar(void) {
+    installSystemExtraVisibility();
+    void *original = nullptr;
+    if (void *extra = DobbySymbolResolver("HIToolbox", "_GetThemeMenuTitleExtra")) DobbyHook(extra, (void *)menuTitleExtra, &original);
+    if (void *width = DobbySymbolResolver("HIToolbox", "__GetThemeAppleMenuTitleWidth")) DobbyHook(width, (void *)appleMenuTitleWidth, &original);
     Override("NSStatusBarButton", @selector(setTitle:), (IMP)HookStatusButtonTitle, &gOrigStatusButtonTitle);
     const char *prog = getprogname();
     if (!strcmp(prog, "ControlCenter") || !strcmp(prog, "NotificationCenter")) {
@@ -2986,6 +3711,9 @@ static void InstallMenuBar(void) {
         Override("NSScreen", sel_registerName("_revealedMenuBarHeight"), (IMP)HookScreenRevealedMBH, &gOrigScreenRevealedMBH);
     }
     if (strcmp(prog, "MenuBarAgent")) return;
+    installLegacyExtraVisibility();
+    installStatusItemOrder();
+    gUsesMountainLionTitleLayout = installMenuBarTitleLayout();
     Override("CABackdropLayer", @selector(init), (IMP)HookBackdropInit, &gOrigBackdropInit);
     Override("CALayer", @selector(removeFromSuperlayer), (IMP)HookLayerRemove, &gOrigLayerRemove);
     Override("NSViewBackingLayer", @selector(addSublayer:), (IMP)HookBarAddSublayer, &gOrigBarAddSublayer);
@@ -3058,6 +3786,7 @@ static void Install(void) {
     DisableVibrancy();
     UseLionColors();
     InstallGlyphs();
+    if (IsFinder()) InstallFinderThumbnails();
     InstallMenuBar();
 
     // These fill themselves from layers without asking CoreUI. Asked to draw instead, they come here.
@@ -3073,6 +3802,9 @@ static void Install(void) {
     Override("NSPopupMenuWindow", sel_registerName("_cornerMaskShouldDefineShadow"), (IMP)HookMenuMaskDefinesShadow, &gOrigMenuMaskDefinesShadow);
     Override("NSPopupMenuWindow", sel_registerName("_commonPresentFromView:animated:"), (IMP)HookMenuPresent, &gOrigMenuPresent);
     Override("NSRootMenuWindowBackgroundView", @selector(layout), (IMP)HookMenuBackgroundLayout, &gOrigMenuBackgroundLayout);
+    Override("NSPopoverFrame", @selector(layout), (IMP)HookPopoverLayout, &gOrigPopoverLayout);
+    Override("NSPopoverFrame", @selector(viewDidMoveToWindow), (IMP)HookPopoverMoved, &gOrigPopoverMoved);
+    Override("NSPopoverFrame", sel_registerName("_setWindowBackgroundBlurIfNeeded"), (IMP)HookPopoverBlurUpdate, &gOrigPopoverBlurUpdate);
     if (objc_getClass("NSMenuWindowManagerBackgroundView"))
         Override("NSMenuWindowManagerBackgroundView", @selector(layout), (IMP)HookMenuWMBackgroundLayout, &gOrigMenuWMBackgroundLayout);
     if (objc_getClass("NSGlassEffectView"))
@@ -3103,6 +3835,13 @@ static void Install(void) {
     Override("NSSegmentItemView", sel_registerName("_preferredAppearanceForSegmentImageView:"), (IMP)HookSegmentImageAppearance, &gOrigSegmentImageAppearance);
     Override("NSSegmentItemView", sel_registerName("emphasized"), (IMP)HookSegmentEmphasized, &gOrigSegmentEmphasized);
     Override("NSSegmentItemView", @selector(setSelected:), (IMP)HookSegmentSetSelected, &gOrigSegmentSetSelected);
+    if ([NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.apple.finder"]) {
+        Override("NSSegmentItemView", @selector(setImage:), (IMP)HookSegmentSetImage, &gOrigSegmentSetImage);
+        Override("NSSegmentItemView", @selector(layout), (IMP)HookSegmentLayout, &gOrigSegmentLayout);
+        Override("NSSegmentItemView", @selector(setHighlighted:), (IMP)HookSegmentSetHighlighted, &gOrigSegmentSetHighlighted);
+        Override("NSSegmentItemView", sel_registerName("setLeadingSegmentHighlightState:"), (IMP)HookSegmentSetLeadingState, &gOrigSegmentSetLeadingState);
+        Override("NSSegmentItemView", sel_registerName("setTrailingSegmentHighlightState:"), (IMP)HookSegmentSetTrailingState, &gOrigSegmentSetTrailingState);
+    }
     Override("NSSegmentItemLabelCell", sel_registerName("_textAttributes"), (IMP)HookLabelAttributes, &gOrigLabelAttributes);
     Override("NSSegmentItemLabelCell", sel_registerName("_contentStyleOverride"), (IMP)NoContentStyle, (id (**)(id, SEL))NULL);
     Override("NSSegmentItemLabelCell", sel_registerName("interiorBackgroundStyle"), (IMP)HookLabelStyle, &gOrigLabelStyle);

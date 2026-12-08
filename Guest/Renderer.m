@@ -18,6 +18,8 @@ extern void *CUICreateRenderer(CFDictionaryRef properties);
 extern void CUIDraw(void *renderer, CGRect frame, CGContextRef context, CFDictionaryRef options, CFDictionaryRef *results);
 extern Boolean CUIExists(void *renderer, CFDictionaryRef options);
 extern const CFStringRef kCUIScaleKey;
+extern const CFStringRef kCUIWidgetImage, kCUIImageNameKey, kCUIImageToolbarArrangeBy;
+extern const CFStringRef kCUIBackgroundTypeKey, kCUIBackgroundTypeRaised;
 extern void CGContextSetBaseCTM(CGContextRef context, CGAffineTransform transform);
 
 // CoreUI and HITheme pick 1x or 2x art from the context's default user space, its base CTM, which AppKit sets on a Retina window. A plain
@@ -209,6 +211,50 @@ static void DrawHandGlyph(NSString *name, CGRect frame) {
 }
 
 // One of Mountain Lion's own images, by NSImage name or by path. At its natural size if it fits, so its pixels land on pixels, and centred.
+@interface NSImage (LionessPrivateDrawing)
+- (instancetype)initWithSourceImage:(NSImage *)image;
+- (void)setSelected:(BOOL)value;
+- (void)setEmphasized:(BOOL)value;
+- (void)setActive:(BOOL)value;
+- (void)_drawMappingAlignmentRectToRect:(NSRect)rect
+                              withState:(NSUInteger)state
+                        backgroundStyle:(NSInteger)style
+                              operation:(NSCompositingOperation)operation
+                               fraction:(CGFloat)fraction
+                                   flip:(BOOL)flip
+                                  hints:(NSDictionary *)hints;
+@end
+
+static void DrawSidebarImage(CFDictionaryRef options, CGContextRef cg, CGRect frame) {
+    NSAutoreleasePool *pool = [NSAutoreleasePool new];
+    NSString *path = (NSString *)CFDictionaryGetValue(options, CFSTR("source"));
+    if (!path.length) {
+        [pool drain];
+        return;
+    }
+    static NSMutableDictionary *templates;
+    if (!templates) templates = [NSMutableDictionary new];
+    NSImage *source = [templates objectForKey:path];
+    if (!source) {
+        source = [[[NSImage alloc] initWithContentsOfFile:path] autorelease];
+        if (source) {
+            source.template = YES;
+            [templates setObject:source forKey:path];
+        }
+    }
+    if (source) {
+        NSImage *sidebar = [[[NSClassFromString(@"NSSidebarImage") alloc] initWithSourceImage:source] autorelease];
+        [sidebar setSelected:[(id)CFDictionaryGetValue(options, CFSTR("selected")) boolValue]];
+        [sidebar setActive:[(id)CFDictionaryGetValue(options, CFSTR("sidebar.active")) boolValue]];
+        [sidebar setEmphasized:[(id)CFDictionaryGetValue(options, CFSTR("sidebar.emphasized")) boolValue]];
+        [NSGraphicsContext saveGraphicsState];
+        [NSGraphicsContext setCurrentContext:[NSGraphicsContext graphicsContextWithGraphicsPort:cg flipped:NO]];
+        [sidebar _drawMappingAlignmentRectToRect:frame withState:1 backgroundStyle:0 operation:NSCompositeSourceOver fraction:1 flip:NO hints:nil];
+        [NSGraphicsContext restoreGraphicsState];
+    }
+    [pool drain];
+}
+
 static void DrawNamedImage(CFDictionaryRef options, CGContextRef cg, CGRect frame) {
     NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
     NSString *wanted = (NSString *)CFDictionaryGetValue(options, CFSTR("source"));
@@ -231,15 +277,79 @@ static void DrawNamedImage(CFDictionaryRef options, CGContextRef cg, CGRect fram
         [NSGraphicsContext saveGraphicsState];
         [NSGraphicsContext setCurrentContext:context];
         [image setTemplate:NO];
-        [image drawInRect:target fromRect:NSZeroRect operation:NSCompositeSourceOver fraction:1];
         // On a selected row the same shape is white, as in Finder.
-        if (CFDictionaryContainsKey(options, CFSTR("selected"))) {
-            [[NSColor whiteColor] set];
-            NSRectFillUsingOperation(NSInsetRect(frame, -16, -16), NSCompositeSourceIn);
+        if (CFDictionaryContainsKey(options, CFSTR("selected")) && [wanted hasPrefix:@"/"]) {
+            [image setTemplate:YES];
+            [image _drawMappingAlignmentRectToRect:target withState:0x61 backgroundStyle:10 operation:NSCompositeSourceOver fraction:1 flip:NO hints:nil];
+            [image setTemplate:NO];
+        } else {
+            [image drawInRect:target fromRect:NSZeroRect operation:NSCompositeSourceOver fraction:1];
+            if (CFDictionaryContainsKey(options, CFSTR("selected"))) {
+                [[NSColor whiteColor] set];
+                NSRectFillUsingOperation(NSInsetRect(frame, -16, -16), NSCompositeSourceIn);
+            }
         }
         [NSGraphicsContext restoreGraphicsState];
     }
     [pool drain];
+}
+
+static void DrawToolbarGlyph(CFDictionaryRef options, CGContextRef cg, CGRect frame) {
+    NSAutoreleasePool *pool = [NSAutoreleasePool new];
+    NSString *name = (NSString *)CFDictionaryGetValue(options, CFSTR("source"));
+    if ([name isEqualToString:@"ToolbarArrangeBy"]) {
+        NSDictionary *art = @{
+            @"widget" : (id)kCUIWidgetImage,
+            (id)kCUIImageNameKey : (id)kCUIImageToolbarArrangeBy,
+            (id)kCUIBackgroundTypeKey : (id)kCUIBackgroundTypeRaised,
+            @"state" : @"active"
+        };
+        if (!gRenderer) gRenderer = CUICreateRenderer(NULL);
+        CUIDraw(gRenderer, frame, cg, (CFDictionaryRef)art, NULL);
+        [pool drain];
+        return;
+    }
+
+    NSImage *image = [[LoadedImage(name) copy] autorelease];
+    if (image.size.width > 0 && image.size.height > 0 &&
+        [image respondsToSelector:@selector(_drawMappingAlignmentRectToRect:withState:backgroundStyle:operation:fraction:flip:hints:)]) {
+        image.template = YES;
+        NSSize natural = image.alignmentRect.size;
+        if (natural.width > 0 && natural.height > 0) {
+            CGFloat scale = MIN(1.0, MIN(frame.size.width / natural.width, (frame.size.height - 1.0) / natural.height));
+            NSSize size = NSMakeSize(natural.width * scale, natural.height * scale);
+            NSRect target = NSMakeRect(floor(CGRectGetMidX(frame) - size.width / 2), floor(CGRectGetMidY(frame) - size.height / 2), size.width, size.height);
+
+            BOOL selected = CFDictionaryContainsKey(options, CFSTR("selected"));
+            enum { LionImageBackgroundRaised = 6, LionImageBackgroundLowered = 7 };
+            int backgroundStyle = selected ? LionImageBackgroundLowered : LionImageBackgroundRaised;
+            [NSGraphicsContext saveGraphicsState];
+            [NSGraphicsContext setCurrentContext:[NSGraphicsContext graphicsContextWithGraphicsPort:cg flipped:NO]];
+            enum { LionImageStateActive = 1, LionImageStateOn = 1 << 5 };
+            NSUInteger state = LionImageStateActive | (selected ? LionImageStateOn : 0);
+            [image _drawMappingAlignmentRectToRect:target
+                                         withState:state
+                                   backgroundStyle:backgroundStyle
+                                         operation:NSCompositeSourceOver
+                                          fraction:1.0
+                                              flip:NO
+                                             hints:nil];
+            [NSGraphicsContext restoreGraphicsState];
+        }
+    }
+    [pool drain];
+}
+
+static OSStatus drawMenuBackground(CFDictionaryRef options, CGContextRef context, CGRect frame) {
+    CFTypeRef style = CFDictionaryGetValue(options, CFSTR("style")) ?: CFSTR("");
+    HIThemeMenuDrawInfo info = {0, kThemeMenuTypePopUp};
+    if (CFEqual(style, CFSTR("menubar")))
+        info.menuType = kThemeMenuTypePullDown;
+    else if (CFEqual(style, CFSTR("submenu")))
+        info.menuType = kThemeMenuTypeHierarchical;
+    const CGFloat verticalPadding = 4.0;
+    CGRect menuBounds = CGRectInset(frame, 0, verticalPadding);
+    return HIThemeDrawMenuBackground(&menuBounds, &info, context, kHIThemeOrientationInverted);
 }
 
 static OSStatus DrawOptions(const LionessDrawMessage *m, void *pixels, uint32_t width, uint32_t height, uint32_t rowBytes, CGColorSpaceRef space) {
@@ -253,13 +363,23 @@ static OSStatus DrawOptions(const LionessDrawMessage *m, void *pixels, uint32_t 
     if (!cg) { CFRelease(options); return -1; }
     SetBackingScale(cg, m->scale);
     CGRect frame = CGRectMake(LIONESS_PADDING, LIONESS_PADDING, m->width, m->height);
-    if (CFEqual(CFDictionaryGetValue(options, CFSTR("widget")) ?: CFSTR(""), CFSTR("lioness.image"))) DrawNamedImage(options, cg, frame);
-    else if (CFEqual(CFDictionaryGetValue(options, CFSTR("widget")) ?: CFSTR(""), CFSTR("lioness.levelindicator"))) DrawLevelIndicator(options, cg, frame);
+    CFTypeRef widget = CFDictionaryGetValue(options, CFSTR("widget")) ?: CFSTR("");
+    OSStatus status = noErr;
+    if (CFEqual(widget, CFSTR("lioness.image")))
+        DrawNamedImage(options, cg, frame);
+    else if (CFEqual(widget, CFSTR("lioness.sidebar.image")))
+        DrawSidebarImage(options, cg, frame);
+    else if (CFEqual(widget, CFSTR("lioness.toolbar.glyph")))
+        DrawToolbarGlyph(options, cg, frame);
+    else if (CFEqual(widget, CFSTR("lioness.levelindicator")))
+        DrawLevelIndicator(options, cg, frame);
+    else if (CFEqual(widget, CFSTR("lioness.menu.background")))
+        status = drawMenuBackground(options, cg, frame);
     else DrawInLionsTerms(options, cg, pixels, width, height, rowBytes, m->scale, frame, space);
     CGContextFlush(cg);
     CGContextRelease(cg);
     CFRelease(options);
-    return noErr;
+    return status;
 }
 
 static uint32_t IsBlank(const void *pixels, size_t size) {
@@ -630,6 +750,61 @@ static NSData *RunSheetEffect(const LionessSheetRequest *r) {
     return [NSPropertyListSerialization dataFromPropertyList:frames format:NSPropertyListBinaryFormat_v1_0 errorDescription:NULL];
 }
 
+static void *FramePhotoThumbnail(const LionessThumbnailMessage *request, LionessImageInfo *info, CGRect *content, size_t *size) {
+    uint32_t width = request->width, height = request->height, scale = request->scale;
+    uint32_t limit = LIONESS_MAX_THUMBNAIL_PIXELS;
+    if (!width || !height || width > limit || height > limit || !scale || scale > LIONESS_MAX_SCALE) return NULL;
+    if (!request->iconWidth || !request->iconHeight || request->iconWidth > limit / scale || request->iconHeight > limit / scale) return NULL;
+    if (request->pixels.size != width * height * 4 || !request->pixels.address) return NULL;
+
+    typedef CGImageRef (*CreateIcon)(CGImageRef, unsigned, CGSize, CGFloat, void *, BOOL);
+    static CreateIcon createIcon;
+    if (!createIcon) {
+        void *quickLook = dlopen("/System/Library/Frameworks/QuickLook.framework/Versions/A/QuickLook", RTLD_LAZY);
+        if (quickLook) createIcon = (CreateIcon)dlsym(quickLook, "QLIconCreateWithImage");
+        if (!createIcon) return NULL;
+    }
+
+    CGBitmapInfo format = kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little;
+    static CGColorSpaceRef space;
+    if (!space) space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!space) return NULL;
+
+    CGDataProviderRef data = CGDataProviderCreateWithData(NULL, request->pixels.address, request->pixels.size, NULL);
+    if (!data) return NULL;
+    CGImageRef photo = CGImageCreate(width, height, 8, 32, width * 4, space, format, data, NULL, false, kCGRenderingIntentDefault);
+    CGDataProviderRelease(data);
+    if (!photo) return NULL;
+
+    enum { PhotoIconFlavor = 5 };
+    struct {
+        CGRect outline, content;
+        double extra[20];
+    } geometry = {0};
+    CGSize iconSize = CGSizeMake(request->iconWidth, request->iconHeight);
+    CGImageRef framed = createIcon(photo, PhotoIconFlavor, iconSize, scale, &geometry, YES);
+    CGImageRelease(photo);
+    if (!framed) return NULL;
+
+    info->pixelWidth = (uint32_t)CGImageGetWidth(framed);
+    info->pixelHeight = (uint32_t)CGImageGetHeight(framed);
+    info->rowBytes = info->pixelWidth * 4;
+    *size = (size_t)info->rowBytes * info->pixelHeight;
+    void *pixels = calloc(*size, 1);
+    CGContextRef bitmap = pixels ? CGBitmapContextCreate(pixels, info->pixelWidth, info->pixelHeight, 8, info->rowBytes, space, format) : NULL;
+    if (!bitmap) {
+        free(pixels);
+        CGImageRelease(framed);
+        return NULL;
+    }
+    CGContextDrawImage(bitmap, CGRectMake(0, 0, info->pixelWidth, info->pixelHeight), framed);
+    CGContextFlush(bitmap);
+    CGContextRelease(bitmap);
+    CGImageRelease(framed);
+    *content = geometry.content;
+    return pixels;
+}
+
 int main(void) {
     InstallStandInWindowServer();
     const char *portText = getenv("LIONESS_PORT");
@@ -644,6 +819,8 @@ int main(void) {
             LionessRequestMessage request;
             LionessDrawMessage draw;
             LionessSheetMessage sheet;
+            LionessThumbnailMessage thumbnail;
+            LionessThumbnailReply framed;
             LionessReplyMessage reply;
             char room[sizeof(LionessDrawMessage) + 128];
         } m;
@@ -654,17 +831,31 @@ int main(void) {
         }
         mach_port_t replyPort = m.request.header.msgh_remote_port;
         int id = m.request.header.msgh_id;
-        if ((id != LIONESS_MSG_RENDER && id != LIONESS_MSG_DRAW && id != LIONESS_MSG_SHEET) || !replyPort) {
+        if ((id != LIONESS_MSG_RENDER && id != LIONESS_MSG_DRAW && id != LIONESS_MSG_SHEET && id != LIONESS_MSG_THUMBNAIL) || !replyPort) {
             mach_msg_destroy(&m.request.header);
             continue;
+        }
+        if (id == LIONESS_MSG_THUMBNAIL) {
+            bool valid = (m.request.header.msgh_bits & MACH_MSGH_BITS_COMPLEX) && m.request.header.msgh_size == sizeof m.thumbnail &&
+                         m.thumbnail.body.msgh_descriptor_count == 1 && m.thumbnail.pixels.type == MACH_MSG_OOL_DESCRIPTOR;
+            if (!valid) {
+                mach_msg_destroy(&m.request.header);
+                continue;
+            }
         }
         LionessRequest r = m.request.request;
         LionessImageInfo info;
         memset(&info, 0, sizeof info);
         void *pixels = NULL;
         size_t size = 0;
+        CGRect content = CGRectZero;
         NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
-        if (id == LIONESS_MSG_SHEET) {
+        if (id == LIONESS_MSG_THUMBNAIL) {
+            pixels = FramePhotoThumbnail(&m.thumbnail, &info, &content, &size);
+            m.thumbnail.header.msgh_remote_port = MACH_PORT_NULL;
+            mach_msg_destroy(&m.thumbnail.header);
+            if (!pixels) info.status = (uint32_t)paramErr;
+        } else if (id == LIONESS_MSG_SHEET) {
             NSData *frames = RunSheetEffect(&m.sheet.sheet);
             if (frames && frames.length) {
                 size = frames.length;
@@ -706,6 +897,13 @@ int main(void) {
         memset(&m.reply, 0, sizeof m.reply);
         m.reply.header.msgh_bits = MACH_MSGH_BITS_COMPLEX | MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0);
         m.reply.header.msgh_size = sizeof m.reply;
+        if (id == LIONESS_MSG_THUMBNAIL) {
+            m.reply.header.msgh_size = sizeof m.framed;
+            m.framed.contentX = (uint32_t)content.origin.x;
+            m.framed.contentY = (uint32_t)content.origin.y;
+            m.framed.contentWidth = (uint32_t)content.size.width;
+            m.framed.contentHeight = (uint32_t)content.size.height;
+        }
         m.reply.header.msgh_remote_port = replyPort;
         m.reply.header.msgh_id = id + 100;
         m.reply.body.msgh_descriptor_count = 1;
@@ -715,7 +913,7 @@ int main(void) {
         m.reply.pixels.copy = MACH_MSG_VIRTUAL_COPY;
         m.reply.pixels.type = MACH_MSG_OOL_DESCRIPTOR;
         m.reply.info = info;
-        kr = mach_msg(&m.reply.header, MACH_SEND_MSG, sizeof m.reply, 0, MACH_PORT_NULL, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
+        kr = mach_msg(&m.reply.header, MACH_SEND_MSG, m.reply.header.msgh_size, 0, MACH_PORT_NULL, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
         if (kr != KERN_SUCCESS) fprintf(stderr, "renderer: reply failed: %#x\n", kr);
         free(pixels);
         [pool drain];

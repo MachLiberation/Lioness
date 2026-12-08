@@ -15,20 +15,27 @@ OUT="$BUILD/Lioness-$VERSION.pkg"
 UNINSTALL_OUT="$BUILD/Lioness-Uninstaller-$VERSION.pkg"
 UNINSTALL_SCRIPTS="$BUILD/pkg-uninstall-scripts"
 RENDERER="$ROOT/ml-root/usr/libexec/lioness/renderer"
-cmake --build "$BUILD" --target appkitd skylightaugmentord lionessmenud LionessSpotlight LionessAqua LionessMenus DockFixes LionessRenderer
+cmake --build "$BUILD" --target \
+    appkitd skylightaugmentord lionessmenud LionessSpotlight LionessMenuExtras \
+    LionessAqua LionessMenus DockFixes LionessRenderer
 chmod -R u+w "$STAGE" 2>/dev/null || true
 rm -rf "${BUILD:?}/pkg-root" "${BUILD:?}/pkg-plugins" "${BUILD:?}/pkg-uninstall-scripts" "${OUT:?}" "${UNINSTALL_OUT:?}"
 mkdir -p "$HOME_STAGE/tweak" "$BUNDLE/Contents/MacOS"
 
 cp "$BUILD/appkitd" "$BUILD/skylightaugmentord" "$BUILD/lionessmenud" "$BUILD/LionessSpotlight" "$RENDERER" "$HOME_STAGE/"
+cp -R "$BUILD/LionessMenuExtras.app" "$HOME_STAGE/"
+plutil -replace CFBundleShortVersionString -string "$VERSION" "$HOME_STAGE/LionessMenuExtras.app/Contents/Info.plist"
+plutil -replace CFBundleVersion -string "$VERSION" "$HOME_STAGE/LionessMenuExtras.app/Contents/Info.plist"
 cp "$BUILD/libLionessAqua.dylib" "$BUILD/libLionessMenus.dylib" "$BUILD/libDockFixes.dylib" "$HOME_STAGE/tweak/"
 cp "$ROOT/Package/LionessSetup.sh" "$ROOT/Package/Uninstall.sh" \
    "$ROOT/Package/libLionessAqua.dylib.blacklist" "$ROOT/Package/libLionessMenus.dylib.blacklist" \
    "$ROOT/Package/libDockFixes.dylib.blacklist" \
    "$ROOT/Package/com.lioness.appkitd.plist" "$ROOT/Package/com.lioness.skylightaugmentord.plist" \
-   "$ROOT/Package/com.lioness.menud.plist" "$ROOT/Package/com.lioness.setup.plist" "$HOME_STAGE/"
+   "$ROOT/Package/com.lioness.menud.plist" "$ROOT/Package/com.lioness.menu-extras.plist" \
+   "$ROOT/Package/com.lioness.setup.plist" "$HOME_STAGE/"
 codesign -f -s - "$HOME_STAGE/appkitd" "$HOME_STAGE/skylightaugmentord" "$HOME_STAGE/lionessmenud" \
-   "$HOME_STAGE/LionessSpotlight" "$HOME_STAGE/tweak/libLionessAqua.dylib" "$HOME_STAGE/tweak/libLionessMenus.dylib" "$HOME_STAGE/tweak/libDockFixes.dylib"
+   "$HOME_STAGE/LionessSpotlight" "$HOME_STAGE/LionessMenuExtras.app" "$HOME_STAGE/tweak/libLionessAqua.dylib" \
+   "$HOME_STAGE/tweak/libLionessMenus.dylib" "$HOME_STAGE/tweak/libDockFixes.dylib"
 # The daemon runs as nobody, and everything it reads must be readable by it.
 chmod -R a+rX,go-w "$HOME_STAGE"
 chmod 755 "$HOME_STAGE/appkitd" "$HOME_STAGE/skylightaugmentord" "$HOME_STAGE/lionessmenud" \

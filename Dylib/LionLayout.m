@@ -27,6 +27,7 @@ SOFTWARE.
 @import Cocoa;
 #include <dlfcn.h>
 #import <CoreText/CoreText.h>
+#import <objc/message.h>
 #import "ZKSwizzle.h"
 #import <dobby.h>
 #include <os/log.h>
@@ -75,6 +76,8 @@ SOFTWARE.
 static NSImage *cornerImage;
 bool LionessImageIsGlyph(NSImage *image);
 static void FollowAboutPanels(void);
+static void FollowTitlebarFocus(void);
+static void installSidebarDragEffects(void);
 
 // The cut of Lucida Grande that Lion's interface used, which is what its text is measured in. It's in the system's own file, under a hidden name. AppKit copies font
 // descriptors, and those go by name, and a hidden name then comes back as Times. So the face is taken out of the file and given a name that can be asked for, for this process.
@@ -232,18 +235,24 @@ __attribute__((constructor)) static void LionLayoutInit(void) {
     cornerImage.capInsets = NSEdgeInsetsMake(radius, radius, radius, radius);
     cornerImage.resizingMode = NSImageResizingModeStretch;
 
-    RegisterUIFonts();
+    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier;
+    BOOL hookFonts = ![bundleID hasPrefix:@"org.mozilla."];
+    if (hookFonts) RegisterUIFonts();
     FollowAboutPanels();
+    FollowTitlebarFocus();
+    installSidebarDragEffects();
     static void *original[16];
     int n = 0;
-    HookSymbol(NULL, "CTFontCreateWithFontDescriptor", (void *)HookFontCreate, (void **)&gOrigFontCreate);
-    HookSymbol(NULL, "CTFontCreateWithFontDescriptorAndOptions", (void *)HookFontCreateOpts, (void **)&gOrigFontCreateOpts);
-    Method mbFont = class_getClassMethod(NSFont.class, @selector(menuBarFontOfSize:));
-    if (mbFont) gOrigMenuBarFont = (NSFont *(*)(id, SEL, CGFloat))method_setImplementation(mbFont, (IMP)HookMenuBarFont);
-    if (!strcmp(getprogname(), "MenuBarAgent")) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [NSNotificationCenter.defaultCenter postNotificationName:@"NSMenuFontSizeDidChangeNotification" object:nil];
-        });
+    if (hookFonts) {
+        HookSymbol(NULL, "CTFontCreateWithFontDescriptor", (void *)HookFontCreate, (void **)&gOrigFontCreate);
+        HookSymbol(NULL, "CTFontCreateWithFontDescriptorAndOptions", (void *)HookFontCreateOpts, (void **)&gOrigFontCreateOpts);
+        Method mbFont = class_getClassMethod(NSFont.class, @selector(menuBarFontOfSize:));
+        if (mbFont) gOrigMenuBarFont = (NSFont *(*)(id, SEL, CGFloat))method_setImplementation(mbFont, (IMP)HookMenuBarFont);
+        if (!strcmp(getprogname(), "MenuBarAgent")) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [NSNotificationCenter.defaultCenter postNotificationName:@"NSMenuFontSizeDidChangeNotification" object:nil];
+            });
+        }
     }
     HookSymbol("AppKit", "_NSToolbarItemViewerCompatabilitySelectionWidgetDefaultValueFunction", (void *)FlagTrue, &original[n++]);
     HookSymbol("AppKit", "_NSBoxUseLegacyMetricsDefaultValueFunction", (void *)FlagTrue, &original[n++]);
@@ -252,7 +261,6 @@ __attribute__((constructor)) static void LionLayoutInit(void) {
     HookSymbol("AppKit", "_NSToolbarItemViewerSupportsSelectionRolloverDefaultValueFunction", (void *)FlagFalse, &original[n++]);
     HookSymbol("AppKit", "_NSToolbarCompatibilityExpansionMetricsDefaultValueFunction", (void *)FlagFalse, &original[n++]);
     HookSymbol("AppKit", "_NSSidebarUsesGoldenMetrics", (void *)FlagFalse, &original[n++]);
-    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier;
     if (![bundleID isEqualToString:@"com.apple.Music"] && ![bundleID isEqualToString:@"com.apple.Preview"])
         HookSymbol("AppKit", "_NSTableViewCanUseGoldenStylesDefaultValueFunction", (void *)FlagFalse, &original[n++]);
     HookSymbol("AppKit", "_NSScrollViewUseLegacyScrollingDefaultValueFunction", (void *)FlagTrue, &original[n++]);
@@ -441,6 +449,279 @@ static void FollowAboutPanels(void) {
     }
 }
 
+extern NSImage *LionessFinderToolbarGlyph(NSString *name, BOOL selected);
+
+static NSString *const finderViewSwitcher = @"com.apple.finder.SWCH";
+static NSString *const finderArrangeGlyph = @"ToolbarArrangeBy";
+static const CGFloat finderArrangeWidth = 40.0;
+
+static void StyleFinderToolbarSegments(NSToolbarItem *item, NSArray<NSString *> *names, BOOL viewSwitcher) {
+    if ([item isKindOfClass:NSToolbarItemGroup.class]) {
+        NSToolbarItemGroup *group = (NSToolbarItemGroup *)item;
+        NSArray<NSToolbarItem *> *subitems = group.subitems;
+        if (subitems.count == names.count) {
+            for (NSUInteger index = 0; index < names.count; index++) {
+                BOOL selected = viewSwitcher && [group isSelectedAtIndex:(NSInteger)index];
+                NSImage *image = LionessFinderToolbarGlyph(names[index], selected);
+                if (image && subitems[index].image != image) subitems[index].image = image;
+            }
+        }
+    }
+
+    if (![item.view isKindOfClass:NSSegmentedControl.class]) return;
+
+    NSSegmentedControl *control = (NSSegmentedControl *)item.view;
+    if (names.count != (NSUInteger)control.segmentCount) return;
+
+    SEL setAlternate = NSSelectorFromString(@"setAlternateImage:forSegment:");
+    SEL getAlternate = NSSelectorFromString(@"alternateImageForSegment:");
+    BOOL supportsAlternate = viewSwitcher && [control respondsToSelector:setAlternate] && [control respondsToSelector:getAlternate];
+
+    for (NSInteger index = 0; index < control.segmentCount; index++) {
+        BOOL selected = viewSwitcher && [control isSelectedForSegment:index];
+        NSImage *image = LionessFinderToolbarGlyph(names[index], selected && !supportsAlternate);
+        if (image && [control imageForSegment:index] != image) [control setImage:image forSegment:index];
+
+        if (supportsAlternate) {
+            NSImage *alternate = LionessFinderToolbarGlyph(names[index], YES);
+            NSImage *current = ((NSImage *(*)(id, SEL, NSInteger))objc_msgSend)(control, getAlternate, index);
+            if (alternate && alternate != current) ((void (*)(id, SEL, NSImage *, NSInteger))objc_msgSend)(control, setAlternate, alternate, index);
+        }
+    }
+}
+
+static void StyleFinderToolbarItem(NSToolbarItem *item) {
+    NSString *identifier = item.itemIdentifier;
+    if ([identifier isEqualToString:@"com.apple.finder.BACK"]) {
+        StyleFinderToolbarSegments(item, @[ @"NSGoLeftTemplate", @"NSGoRightTemplate" ], NO);
+        return;
+    }
+
+    if ([identifier isEqualToString:finderViewSwitcher]) {
+        StyleFinderToolbarSegments(item, @[ @"NSIconViewTemplate", @"NSListViewTemplate", @"NSColumnViewTemplate", @"NSFlowViewTemplate" ], YES);
+        return;
+    }
+
+    BOOL arrange = [identifier isEqualToString:@"com.apple.finder.ARNG"];
+    NSImage *image;
+    if ([identifier isEqualToString:@"com.apple.finder.ACTN"])
+        image = LionessFinderToolbarGlyph(@"NSActionTemplate", NO) ?: [NSImage imageNamed:NSImageNameActionTemplate];
+    else if (arrange)
+        image = LionessFinderToolbarGlyph(finderArrangeGlyph, NO);
+    else if ([identifier isEqualToString:@"com.apple.finder.SHAR"])
+        image = LionessFinderToolbarGlyph(@"NSShareTemplate", NO);
+
+    if (arrange && item.view) {
+        NSSize minimum = item.minSize;
+        NSSize maximum = item.maxSize;
+        if (minimum.width != finderArrangeWidth || maximum.width != finderArrangeWidth) {
+            minimum.width = finderArrangeWidth;
+            maximum.width = finderArrangeWidth;
+            item.minSize = minimum;
+            item.maxSize = maximum;
+        }
+    }
+    if (!image) return;
+
+    if ([item.view isKindOfClass:NSPopUpButton.class]) {
+        NSPopUpButton *button = (NSPopUpButton *)item.view;
+        if (arrange && [button.cell isKindOfClass:NSPopUpButtonCell.class]) {
+            NSPopUpButtonCell *cell = button.cell;
+            if (cell.usesItemFromMenu || cell.menuItem.image != image) {
+                NSMenuItem *displayItem = [[NSMenuItem alloc] initWithTitle:@"" action:NULL keyEquivalent:@""];
+                displayItem.image = image;
+                cell.usesItemFromMenu = NO;
+                cell.menuItem = displayItem;
+            }
+            if (button.alternateImage != image) button.alternateImage = image;
+            return;
+        }
+
+        NSMenuItem *label = button.pullsDown ? button.itemArray.firstObject : button.selectedItem;
+        if (label.image != image) label.image = image;
+    } else if (item.image != image) {
+        item.image = image;
+    }
+}
+
+static void RefreshFinderViewSwitcher(NSToolbarItemGroup *group) {
+    if ([group.itemIdentifier isEqualToString:finderViewSwitcher] && [NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.apple.finder"])
+        StyleFinderToolbarItem(group);
+}
+
+hook(NSToolbarItemGroup)
+- (void)setSelectedIndex:(NSInteger)index {
+    ZKOrig(void, index);
+    RefreshFinderViewSwitcher((NSToolbarItemGroup *)self);
+}
+
+- (void)setSelected:(BOOL)selected atIndex:(NSInteger)index {
+    ZKOrig(void, selected, index);
+    RefreshFinderViewSwitcher((NSToolbarItemGroup *)self);
+}
+endhook
+
+hook(TViewSwitcherToolbarItemGroup)
+- (void)changeViewStyle:(id)sender {
+    ZKOrig(void, sender);
+    NSToolbarItemGroup *group = (NSToolbarItemGroup *)self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        RefreshFinderViewSwitcher(group);
+    });
+}
+
+- (void)validate {
+    ZKOrig(void);
+    RefreshFinderViewSwitcher((NSToolbarItemGroup *)self);
+}
+endhook
+
+hook(TArrangeByPopUp)
+- (void)setImage:(NSImage *)image {
+    NSImage *arrange = image ? LionessFinderToolbarGlyph(finderArrangeGlyph, NO) : nil;
+    ZKOrig(void, arrange ?: image);
+}
+
+- (void)setAlternateImage:(NSImage *)image {
+    NSImage *arrange = image ? LionessFinderToolbarGlyph(finderArrangeGlyph, NO) : nil;
+    ZKOrig(void, arrange ?: image);
+}
+endhook
+
+hook(NSPopUpButtonCell)
+- (NSRect)imageRectForBounds:(NSRect)bounds {
+    NSRect rect = ZKOrig(NSRect, bounds);
+    NSPopUpButtonCell *cell = (NSPopUpButtonCell *)self;
+    if (NSIsEmptyRect(rect) || ![cell.controlView isKindOfClass:NSClassFromString(@"TArrangeByPopUp")]) return rect;
+
+    NSImage *image = cell.image;
+    if (!image || image != LionessFinderToolbarGlyph(finderArrangeGlyph, NO)) return rect;
+
+    BOOL rightToLeft = cell.controlView.userInterfaceLayoutDirection == NSUserInterfaceLayoutDirectionRightToLeft;
+    CGFloat center = rightToLeft ? NSMaxX(bounds) - 14.0 : NSMinX(bounds) + 14.0;
+    CGFloat width = MIN(image.size.width, NSWidth(bounds));
+    rect.origin.x = MAX(NSMinX(bounds), MIN(center - width / 2, NSMaxX(bounds) - width));
+    rect.size.width = width;
+    return rect;
+}
+endhook
+
+hook(TArrangementToolbarItem)
+- (void)validate {
+    ZKOrig(void);
+    StyleFinderToolbarItem((NSToolbarItem *)self);
+}
+endhook
+
+static const char finderToolbarSpacingKey;
+static const CGFloat finderToolbarControlGap = 8.0;
+
+static NSSize FinderToolbarSpaceSize(NSToolbarItem *item, NSSize size) {
+    NSToolbar *toolbar = item.toolbar;
+    NSArray<NSNumber *> *widths = objc_getAssociatedObject(toolbar, &finderToolbarSpacingKey);
+    if (!widths) return size;
+
+    NSUInteger index = 0;
+    for (NSToolbarItem *candidate in toolbar.items) {
+        if (candidate == item && index < widths.count) {
+            size.width = widths[index].doubleValue;
+            break;
+        }
+        if ([candidate.itemIdentifier isEqualToString:NSToolbarSpaceItemIdentifier]) index++;
+    }
+    return size;
+}
+
+hook(NSToolbarSpaceItem)
+- (NSSize)minSize {
+    return FinderToolbarSpaceSize((NSToolbarItem *)self, ZKOrig(NSSize));
+}
+
+- (NSSize)maxSize {
+    return FinderToolbarSpaceSize((NSToolbarItem *)self, ZKOrig(NSSize));
+}
+endhook
+
+static NSArray<NSNumber *> *MeasureFinderToolbarSpaces(NSToolbar *toolbar, NSArray<NSNumber *> *widths) {
+    NSArray<NSToolbarItem *> *items = toolbar.items;
+    NSMutableArray<NSNumber *> *measured = [NSMutableArray arrayWithCapacity:widths.count];
+
+    for (NSUInteger index = 0; index + 2 < items.count; index++) {
+        if (![items[index + 1].itemIdentifier isEqualToString:NSToolbarSpaceItemIdentifier]) continue;
+
+        NSView *left = items[index].view;
+        NSView *right = items[index + 2].view;
+        if (!left.window || left.window != right.window || NSIsEmptyRect(left.bounds) || NSIsEmptyRect(right.bounds)) return nil;
+
+        NSRect leftRect = [left convertRect:left.bounds toView:nil];
+        NSRect rightRect = [right convertRect:right.bounds toView:nil];
+        CGFloat gap = MAX(NSMinX(rightRect) - NSMaxX(leftRect), NSMinX(leftRect) - NSMaxX(rightRect));
+        if (gap < 0 || gap > 2 * finderToolbarControlGap || measured.count == widths.count) return nil;
+
+        CGFloat width = widths[measured.count].doubleValue;
+        [measured addObject:@(MAX(0, width + finderToolbarControlGap - gap))];
+    }
+
+    return measured.count == widths.count ? measured : nil;
+}
+
+static void ConfigureFinderToolbar(NSToolbar *toolbar) {
+    if (![toolbar.identifier isEqualToString:@"Browser"] || toolbar.customizationPaletteIsRunning) return;
+
+    NSArray<NSToolbarItemIdentifier> *items = toolbar.itemIdentifiers;
+    NSArray<NSToolbarItemIdentifier> *stockItems = @[
+        @"com.apple.finder.BACK", @"com.apple.finder.SWCH", NSToolbarSpaceItemIdentifier, @"com.apple.finder.ARNG", NSToolbarSpaceItemIdentifier,
+        @"com.apple.finder.SHAR", @"com.apple.finder.LABL", @"com.apple.finder.ACTN", NSToolbarSpaceItemIdentifier, @"com.apple.finder.SRCH"
+    ];
+
+    BOOL hasSiri = [items.lastObject isEqualToString:@"com.apple.finder.SIRI"];
+    NSArray *standardItems = hasSiri ? [items subarrayWithRange:NSMakeRange(0, items.count - 1)] : items;
+    NSMutableArray<NSToolbarItemIdentifier> *previousLayout = [@[
+        @"com.apple.finder.BACK", NSToolbarFlexibleSpaceItemIdentifier, @"com.apple.finder.SWCH", @"com.apple.finder.ACTN", @"com.apple.finder.ARNG",
+        @"com.apple.finder.SHAR", NSToolbarFlexibleSpaceItemIdentifier, @"com.apple.finder.SRCH"
+    ] mutableCopy];
+    if (hasSiri) [previousLayout addObject:items.lastObject];
+
+    NSMutableArray<NSToolbarItemIdentifier> *layout = [previousLayout mutableCopy];
+    for (NSString *identifier in @[ @"com.apple.finder.ACTN", @"com.apple.finder.ARNG", @"com.apple.finder.SHAR" ]) {
+        NSUInteger index = [layout indexOfObject:identifier];
+        [layout insertObject:NSToolbarSpaceItemIdentifier atIndex:index];
+    }
+
+    BOOL needsLayout = [standardItems isEqualToArray:stockItems] || [items isEqualToArray:previousLayout];
+    if (!needsLayout && ![items isEqualToArray:layout]) return;
+
+    NSArray<NSNumber *> *widths = objc_getAssociatedObject(toolbar, &finderToolbarSpacingKey);
+    if (!widths) {
+        NSNumber *gap = @(finderToolbarControlGap);
+        widths = @[ gap, gap, gap ];
+        objc_setAssociatedObject(toolbar, &finderToolbarSpacingKey, widths, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (!needsLayout) toolbar.itemIdentifiers = previousLayout;
+        toolbar.itemIdentifiers = layout;
+    } else if (needsLayout) {
+        toolbar.itemIdentifiers = layout;
+    }
+
+    for (NSToolbarItem *item in toolbar.items) {
+        StyleFinderToolbarItem(item);
+        if ([item.itemIdentifier isEqualToString:@"com.apple.finder.SRCH"] && [item.view isKindOfClass:NSSearchField.class]) {
+            NSSize size = item.maxSize;
+            size.width = 244.0;
+            if (size.height <= 0) size.height = NSHeight(item.view.frame);
+            if (size.height > 0 && item.minSize.width <= size.width) item.maxSize = size;
+        }
+    }
+
+    [toolbar.items.firstObject.view.window layoutIfNeeded];
+    NSArray<NSNumber *> *measured = MeasureFinderToolbarSpaces(toolbar, widths);
+    if (measured && ![measured isEqualToArray:widths]) {
+        objc_setAssociatedObject(toolbar, &finderToolbarSpacingKey, measured, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        toolbar.itemIdentifiers = previousLayout;
+        toolbar.itemIdentifiers = layout;
+        for (NSToolbarItem *item in toolbar.items) StyleFinderToolbarItem(item);
+    }
+}
+
 hook(NSWindow)
 - (id)initWithContentRect:(NSRect)contentRect styleMask:(NSWindowStyleMask)style backing:(NSBackingStoreType)backingStoreType defer:(bool)flag {
     NSString *bundleIdentifier = [[NSBundle mainBundle] bundleIdentifier];
@@ -468,6 +749,17 @@ hook(NSWindow)
 - (void)setStyleMask:(NSWindowStyleMask)style {
     if ([[(NSWindow*)self className] containsString:@"AlertPanel"]) style &= ~(1ULL << 33);
     ZKOrig(void, style);
+}
+
+- (void)setToolbar:(NSToolbar *)toolbar {
+    ZKOrig(void, toolbar);
+
+    if (!toolbar || ![NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.apple.finder"] || ![self.className containsString:@"BrowserWindow"]) return;
+
+    __weak NSWindow *window = (NSWindow *)self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (window.toolbar == toolbar) ConfigureFinderToolbar(toolbar);
+    });
 }
 
 -(void)setToolbarStyle:(NSWindowToolbarStyle)style {
@@ -545,12 +837,6 @@ hook(_NSAlertPanel)
 }
 - (void)setOpaque:(BOOL)opaque {
     ZKOrig(void, YES);
-}
-- (NSColor *)backgroundColor {
-    return [NSColor colorWithSRGBRed:0.929 green:0.929 blue:0.929 alpha:1];
-}
-- (void)setBackgroundColor:(NSColor *)color {
-    ZKOrig(void, [NSColor colorWithSRGBRed:0.929 green:0.929 blue:0.929 alpha:1]);
 }
 endhook
 
@@ -764,7 +1050,105 @@ hook(NSTableHeaderView)
 }
 endhook
 
+static NSAttributedString *EngravedWindowTitle(NSAttributedString *title, NSWindow *window) {
+    if (!title.length) return title;
+    SEL activeAppearance = NSSelectorFromString(@"_hasActiveAppearanceIgnoringKeyFocus");
+    BOOL active =
+        [window respondsToSelector:activeAppearance] ? ((BOOL (*)(id, SEL))objc_msgSend)(window, activeAppearance) : window.isKeyWindow || window.isMainWindow;
+    NSFont *original = [title attribute:NSFontAttributeName atIndex:0 effectiveRange:NULL] ?: [NSFont titleBarFontOfSize:0];
+    NSFont *font = [NSFont fontWithName:gHaveUIFonts ? @"LLucidaGrandeUI" : @"LucidaGrande" size:original.pointSize] ?: original;
+    NSAttributedString *measurement = [[NSAttributedString alloc] initWithString:title.string attributes:@{NSFontAttributeName : font}];
+    NSRect ink = [measurement boundingRectWithSize:NSMakeSize(CGFLOAT_MAX, CGFLOAT_MAX) options:NSStringDrawingUsesDeviceMetrics];
+    CGFloat height = ceil(measurement.size.height);
+    if (NSIsEmptyRect(ink) || height < 1) return title;
+
+    static NSCache<NSString *, NSColor *> *patterns;
+    static NSLayoutManager *metrics;
+    static NSShadow *highlights[2];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        patterns = [NSCache new];
+        patterns.countLimit = 64;
+        metrics = [NSLayoutManager new];
+        for (NSUInteger i = 0; i < 2; i++) {
+            NSShadow *highlight = [NSShadow new];
+            highlight.shadowColor = [NSColor colorWithSRGBRed:1 green:1 blue:1 alpha:i ? 0.55 : 0.30];
+            highlight.shadowOffset = NSMakeSize(0, -1);
+            highlight.shadowBlurRadius = 0;
+            highlights[i] = highlight;
+        }
+    });
+    ink.origin.y += height - [metrics defaultBaselineOffsetForFont:font];
+    NSString *key = [NSString stringWithFormat:@"%@ %g %g %g %g %d", font.fontName, font.pointSize, height, NSMinY(ink), NSMaxY(ink), active];
+    NSColor *foreground = [patterns objectForKey:key];
+    if (!foreground) {
+        CGFloat alpha = active ? 1.0 : 0.58;
+        CGFloat components[] = {46 / 255.0, 46 / 255.0, 46 / 255.0, alpha, 77 / 255.0, 77 / 255.0, 77 / 255.0, alpha};
+        CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGGradientRef gradient = CGGradientCreateWithColorComponents(space, components, NULL, 2);
+        NSImage *pattern = [[NSImage alloc] initWithSize:NSMakeSize(1, height)];
+        for (NSUInteger scale = 1; scale <= 2; scale++) {
+            CGContextRef bitmap = CGBitmapContextCreate(NULL, scale, (size_t)height * scale, 8, 0, space, kCGImageAlphaPremultipliedLast);
+            if (!bitmap) continue;
+            CGContextScaleCTM(bitmap, scale, scale);
+            CGContextDrawLinearGradient(bitmap, gradient, CGPointMake(0, NSMaxY(ink)), CGPointMake(0, NSMinY(ink)),
+                                        kCGGradientDrawsBeforeStartLocation | kCGGradientDrawsAfterEndLocation);
+            CGImageRef image = CGBitmapContextCreateImage(bitmap);
+            NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:image];
+            rep.size = pattern.size;
+            [pattern addRepresentation:rep];
+            CGImageRelease(image);
+            CGContextRelease(bitmap);
+        }
+        CGGradientRelease(gradient);
+        CGColorSpaceRelease(space);
+        foreground = [NSColor colorWithPatternImage:pattern];
+        [patterns setObject:foreground forKey:key];
+    }
+    NSMutableAttributedString *engraved = [title mutableCopy];
+    NSRange range = NSMakeRange(0, engraved.length);
+    [engraved addAttribute:NSFontAttributeName value:font range:range];
+    [engraved addAttribute:NSForegroundColorAttributeName value:foreground range:range];
+    [engraved addAttribute:NSShadowAttributeName value:highlights[active] range:range];
+    return engraved;
+}
+
+static void FollowTitlebarFocus(void) {
+    for (NSNotificationName name in
+         @[ NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification, NSWindowDidBecomeMainNotification, NSWindowDidResignMainNotification ]) {
+        [NSNotificationCenter.defaultCenter addObserverForName:name
+                                                        object:nil
+                                                         queue:NSOperationQueue.mainQueue
+                                                    usingBlock:^(NSNotification *notification) {
+                                                        NSWindow *window = notification.object;
+                                                        dispatch_async(dispatch_get_main_queue(), ^{
+                                                            NSView *frame = window.contentView.superview;
+                                                            if (![frame respondsToSelector:@selector(_titleTextField)]) return;
+                                                            NSTextField *field = [(NSThemeFrame *)frame _titleTextField];
+                                                            NSAttributedString *current = field.attributedStringValue;
+                                                            NSAttributedString *styled = EngravedWindowTitle(current, window);
+                                                            if (![styled isEqualToAttributedString:current]) field.attributedStringValue = styled;
+                                                        });
+                                                    }];
+    }
+}
+
 hook(NSThemeFrame)
+- (NSAttributedString *)_currentTitleTextFieldAttributedString {
+    return EngravedWindowTitle(ZKOrig(NSAttributedString *), [(NSView *)self window]);
+}
+
+- (NSTextField *)_titleTextField {
+    NSTextField *field = ZKOrig(NSTextField *);
+    NSFont *font = field.font;
+    NSString *name = gHaveUIFonts ? @"LLucidaGrandeUI" : @"LucidaGrande";
+    if (font && ![font.fontName isEqualToString:name]) {
+        NSFont *regular = [NSFont fontWithName:name size:font.pointSize];
+        if (regular) field.font = regular;
+    }
+    return field;
+}
+
 - (bool)_isUtility {
     return [[(NSView*)self identifier] isEqual:kAboutThisMac] ? true : ZKOrig(bool);
 }
@@ -932,21 +1316,21 @@ hook(FI_TImageView)
 }
 endhook
 
-hook(TSidebarViewController)
-- (void)outlineView:(id)view draggingEndedAt:(CGPoint)at operation:(unsigned long long)operation {
-    if([(id)self dragShouldRemove])
-        NSShowAnimationEffect(NSAnimationEffectPoof, [NSEvent mouseLocation], NSZeroSize, nil, nil, nil);
-    ZKOrig(void, view, at, operation);
+static void installSidebarDragEffects(void) {
+    SEL selector = @selector(outlineView:draggingEndedAt:operation:);
+    for (NSString *name in @[ @"TSidebarViewController", @"FI_TSidebarViewController" ]) {
+        Class cls = NSClassFromString(name);
+        Method method = class_getInstanceMethod(cls, selector);
+        if (!method) continue;
+        void (*original)(id, SEL, id, CGPoint, unsigned long long) = (void (*)(id, SEL, id, CGPoint, unsigned long long))method_getImplementation(method);
+        IMP replacement = imp_implementationWithBlock(^(id self, id view, CGPoint at, unsigned long long operation) {
+            if ([self respondsToSelector:@selector(dragShouldRemove)] && [self dragShouldRemove])
+                NSShowAnimationEffect(NSAnimationEffectPoof, [NSEvent mouseLocation], NSZeroSize, nil, nil, nil);
+            original(self, selector, view, at, operation);
+        });
+        if (!class_addMethod(cls, selector, replacement, method_getTypeEncoding(method))) method_setImplementation(method, replacement);
+    }
 }
-endhook
-
-hook(FI_TSidebarViewController)
-- (void)outlineView:(id)view draggingEndedAt:(CGPoint)at operation:(unsigned long long)operation {
-    if([(id)self dragShouldRemove])
-        NSShowAnimationEffect(NSAnimationEffectPoof, [NSEvent mouseLocation], NSZeroSize, nil, nil, nil);
-    ZKOrig(void, view, at, operation);
-}
-endhook
 
 hook(TTextField)
 - (void)setFrameOrigin:(NSPoint)origin {
@@ -1042,6 +1426,15 @@ hook(_TtCC6Safari38CompletionListCollectionViewController22InterItemSeparatorVie
 }
 endhook
 
+static void UpdateBrowserWindowTitle(NSWindow *window) {
+    NSThemeFrame *frame = [(id)window _themeFrame];
+    NSTextField *field = [frame _titleTextField];
+    if (![field.stringValue isEqualToString:window.title]) field.stringValue = window.title;
+    NSAttributedString *current = field.attributedStringValue;
+    NSAttributedString *engraved = EngravedWindowTitle(current, window);
+    if (![engraved isEqualToAttributedString:current]) field.attributedStringValue = engraved;
+}
+
 hook(BrowserWindow)
 -(NSThemeFrame*)_themeFrame {
     return ZKOrig(NSThemeFrame*);
@@ -1049,12 +1442,12 @@ hook(BrowserWindow)
 
 -(void)layoutIfNeeded {
     ZKOrig(void);
-    [[[self _themeFrame] _titleTextField] setStringValue:[(NSWindow*)self title]];
+    UpdateBrowserWindowTitle((NSWindow *)self);
 }
 
 -(void)updateCGSWindowTitle {
     ZKOrig(void);
-    [[[self _themeFrame] _titleTextField] setStringValue:[(NSWindow*)self title]];
+    UpdateBrowserWindowTitle((NSWindow *)self);
 }
 
 -(bool)_inLiveResize {

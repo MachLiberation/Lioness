@@ -6,6 +6,7 @@
 // bsd/kern and the stubs in Lion's libsystem_kernel.
 
 #include "IOKit.h"
+#include "../Shared/Protocol.h"
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
 #include <unordered_map>
@@ -16,8 +17,8 @@
 #include <string>
 #include <vector>
 #include <errno.h>
-#include <fcntl.h>
 #include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -351,6 +352,24 @@ static bool Sysctl(Cpu &c, uint64_t &result, int &error) {
     return false;
 }
 
+static thread_local mach_vm_address_t gThumbnailPixels;
+static thread_local mach_vm_size_t gThumbnailBytes;
+
+static void ReleaseThumbnailPixels() {
+    if (!gThumbnailPixels) return;
+
+    mach_vm_deallocate(mach_task_self(), gThumbnailPixels, gThumbnailBytes);
+    gThumbnailPixels = 0;
+    gThumbnailBytes = 0;
+}
+
+static void GuestDeallocate(uint64_t address, uint64_t size) {
+    if (gThumbnailPixels && address == gThumbnailPixels && size == gThumbnailBytes)
+        ReleaseThumbnailPixels();
+    else
+        GuestUnmap(address, size);
+}
+
 // VM calls on the guest's own task. They have to meet the same bookkeeping as mmap (dyld reserves a range
 // with vm_allocate and maps files over it), and the kernel's protections work in 16 KB pages where
 // Lion means 4 KB. Layouts are the MIG requests in Lion's mach_vm and vm_map stubs: both families carry
@@ -393,8 +412,7 @@ static bool GuestVmCall(uint8_t *guest, mach_msg_option_t option, mach_msg_retur
         }
         case 4801: case 3802: {   // mach_vm_deallocate vm_deallocate
             Range *a = (Range *)guest;
-            uint64_t address = a->address, size = a->size;
-            GuestUnmap(address, size);
+            GuestDeallocate(a->address, a->size);
             finish(sizeof(Reply), KERN_SUCCESS);
             return true;
         }
@@ -479,6 +497,15 @@ static mach_msg_return_t GuestMachMsg(const uint64_t arg[8], bool overwrite = fa
         // The whole trailer, as long as the receiver asked for: audit tokens are how servers know who is calling.
         mach_msg_size_t total = got + (mach_msg_size_t)sizeof(mach_msg_trailer_t);
         if (kr == MACH_MSG_SUCCESS && got + sizeof(mach_msg_trailer_t) <= room) total = got + ((mach_msg_trailer_t *)(buffer + got))->msgh_trailer_size;
+        if (kr == MACH_MSG_SUCCESS && got == sizeof(LionessThumbnailMessage) && h->msgh_id == LIONESS_MSG_THUMBNAIL &&
+            (h->msgh_bits & MACH_MSGH_BITS_COMPLEX)) {
+            const auto &thumbnail = *reinterpret_cast<const LionessThumbnailMessage *>(buffer);
+            if (thumbnail.body.msgh_descriptor_count == 1 && thumbnail.pixels.type == MACH_MSG_OOL_DESCRIPTOR) {
+                ReleaseThumbnailPixels();
+                gThumbnailPixels = reinterpret_cast<mach_vm_address_t>(thumbnail.pixels.address);
+                gThumbnailBytes = thumbnail.pixels.size;
+            }
+        }
         memcpy(received, buffer, kr == MACH_RCV_TOO_LARGE ? sizeof(mach_msg_header_t) : std::min(total, receiveSize));
     }
     // host_info: the guest is on an Intel Mac. Launch Services compares this with an app's architectures, and badges every app it thinks cannot run.
@@ -539,7 +566,7 @@ void Syscall(Cpu &c) {
                 else if (GuestMap(*address, arg[2])) GuestZero(*address, arg[2]);
                 else ret = KERN_NO_SPACE;
             } else if (number == 12) {   // _kernelrpc_mach_vm_deallocate_trap(task, address, size)
-                GuestUnmap(arg[1], arg[2]);
+                GuestDeallocate(arg[1], arg[2]);
             }   // 14 is _kernelrpc_mach_vm_protect_trap: all guest memory stays read-write
             c.r[RAX] = (uint64_t)(int64_t)ret;
             return;

@@ -1,6 +1,7 @@
 #include "LionessClient.h"
 #include <bootstrap.h>
 #include <mach/mach.h>
+#include <algorithm>
 #include <mutex>
 #include <stdio.h>
 #include <stdlib.h>
@@ -76,7 +77,7 @@ void ReleasePixels(void *, const void *data, size_t size) {
 }
 
 // With gLock held. `message` has its body filled in; `sendSize` of it goes out and the reply comes back in it.
-CGImageRef Exchange(mach_msg_header_t *message, mach_msg_size_t sendSize, mach_msg_size_t room, int id, int *status) {
+CGImageRef Exchange(mach_msg_header_t *message, mach_msg_size_t sendSize, mach_msg_size_t room, int id, int *status, CGRect *content = nullptr) {
     mach_port_t service = Service();
     if (!service) { if (status) *status = MACH_SEND_INVALID_DEST; return NULL; }
 
@@ -86,7 +87,8 @@ CGImageRef Exchange(mach_msg_header_t *message, mach_msg_size_t sendSize, mach_m
     };
     Received &m = *(Received *)message;
     mach_port_t reply = mig_get_reply_port();
-    message->msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE);
+    bool thumbnail = id == LIONESS_MSG_THUMBNAIL;
+    message->msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE) | (thumbnail ? MACH_MSGH_BITS_COMPLEX : 0);
     message->msgh_size = sendSize;
     message->msgh_remote_port = service;
     message->msgh_local_port = reply;
@@ -106,10 +108,16 @@ CGImageRef Exchange(mach_msg_header_t *message, mach_msg_size_t sendSize, mach_m
         return NULL;
     }
     const LionessReplyMessage &r = m.received.reply;
-    if (r.header.msgh_id != id + 100 || !(r.header.msgh_bits & MACH_MSGH_BITS_COMPLEX)) {
+    mach_msg_size_t replySize = thumbnail ? sizeof(LionessThumbnailReply) : sizeof(LionessReplyMessage);
+    if (r.header.msgh_id != id + 100 || r.header.msgh_size != replySize || !(r.header.msgh_bits & MACH_MSGH_BITS_COMPLEX) ||
+        r.body.msgh_descriptor_count != 1 || r.pixels.type != MACH_MSG_OOL_DESCRIPTOR) {
         mach_msg_destroy(message);
         if (status) *status = MIG_REMOTE_ERROR;
         return NULL;
+    }
+    if (content && thumbnail) {
+        const auto &frame = *(const LionessThumbnailReply *)message;
+        *content = CGRectMake(frame.contentX, frame.contentY, frame.contentWidth, frame.contentHeight);
     }
     if (status) *status = (int)r.info.status;
     size_t size = r.pixels.size;
@@ -120,7 +128,7 @@ CGImageRef Exchange(mach_msg_header_t *message, mach_msg_size_t sendSize, mach_m
         return NULL;
     }
     CGDataProviderRef provider = CGDataProviderCreateWithData(NULL, pixels, size, ReleasePixels);
-    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    CGColorSpaceRef space = thumbnail ? CGColorSpaceCreateWithName(kCGColorSpaceSRGB) : CGColorSpaceCreateDeviceRGB();
     CGImageRef image = CGImageCreate(r.info.pixelWidth, r.info.pixelHeight, 8, 32, r.info.rowBytes, space,
                                      kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little, provider, NULL, false,
                                      kCGRenderingIntentDefault);
@@ -156,6 +164,48 @@ CFDictionaryRef CreateCleanOptions(CFDictionaryRef options) {
 }
 
 } // namespace
+
+extern "C" CGImageRef LionessCopyFramedThumbnail(CGImageRef image, CGSize size, uint32_t scale, CGRect *content) {
+    bool validSize = size.width >= 1 && size.height >= 1;
+    bool validPixels = size.width * scale <= LIONESS_MAX_THUMBNAIL_PIXELS && size.height * scale <= LIONESS_MAX_THUMBNAIL_PIXELS;
+    if (!image || scale < 1 || scale > LIONESS_MAX_SCALE || !validSize || !validPixels) return NULL;
+
+    size_t width = CGImageGetWidth(image), height = CGImageGetHeight(image);
+    if (!width || !height) return NULL;
+    double fit = std::min(1.0, (double)LIONESS_MAX_THUMBNAIL_PIXELS / std::max(width, height));
+    width = std::max((size_t)1, (size_t)(width * fit));
+    height = std::max((size_t)1, (size_t)(height * fit));
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef bitmap = CGBitmapContextCreate(NULL, width, height, 8, width * 4, space, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+    CGColorSpaceRelease(space);
+    if (!bitmap) return NULL;
+    CGContextDrawImage(bitmap, CGRectMake(0, 0, width, height), image);
+
+    union {
+        LionessThumbnailMessage request;
+        struct {
+            LionessThumbnailReply reply;
+            mach_msg_trailer_t trailer;
+        } received;
+    } m = {};
+    m.request.body.msgh_descriptor_count = 1;
+    m.request.pixels.address = CGBitmapContextGetData(bitmap);
+    m.request.pixels.size = (mach_msg_size_t)(width * height * 4);
+    m.request.pixels.copy = MACH_MSG_VIRTUAL_COPY;
+    m.request.pixels.type = MACH_MSG_OOL_DESCRIPTOR;
+    m.request.width = (uint32_t)width;
+    m.request.height = (uint32_t)height;
+    m.request.iconWidth = (uint32_t)size.width;
+    m.request.iconHeight = (uint32_t)size.height;
+    m.request.scale = scale;
+    CGImageRef framed;
+    {
+        std::lock_guard<std::mutex> lock(gLock);
+        framed = Exchange(&m.request.header, sizeof m.request, sizeof m, LIONESS_MSG_THUMBNAIL, nullptr, content);
+    }
+    CGContextRelease(bitmap);
+    return framed;
+}
 
 extern "C" CGImageRef LionessCopyDrawnImage(CFDictionaryRef options, uint32_t width, uint32_t height, uint32_t scale) {
     CFDictionaryRef clean = CreateCleanOptions(options);

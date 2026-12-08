@@ -603,24 +603,26 @@ void LionessStyleMenuBar(void *ctx, void *cgx_window, int fromReshape, int isQfa
         Call3(st->fn_objc_msgSend, (uint64_t)hairline, (uint64_t)st->sel_setContents, (uint64_t)st->cachedHairlineImage);
     }
 
-    WSRect gFrame = { bounds.x, flipped ? bounds.y : (bounds.y + 1.0), bounds.w, bounds.h > 1.0 ? (bounds.h - 1.0) : bounds.h };
+    const double hairlineHeight = 0.5;
+    const double glossHeight = bounds.h > hairlineHeight ? bounds.h - hairlineHeight : bounds.h;
+    WSRect glossFrame = {bounds.x, flipped ? bounds.y : bounds.y + hairlineHeight, bounds.w, glossHeight};
     if (clip) {
-        CallRectArg(st->fn_objc_msgSend, (uint64_t)clip, (uint64_t)st->sel_setFrame, gFrame);
+        CallRectArg(st->fn_objc_msgSend, (uint64_t)clip, (uint64_t)st->sel_setFrame, glossFrame);
         Call3(st->fn_objc_msgSend, (uint64_t)clip, (uint64_t)st->sel_setHidden, (uint64_t)isFullScreen);
     }
     if (backdrop) {
-        WSRect local = { 0.0, 0.0, gFrame.w, gFrame.h };
+        WSRect local = {0.0, 0.0, glossFrame.w, glossFrame.h};
         CallRectArg(st->fn_objc_msgSend, (uint64_t)backdrop, (uint64_t)st->sel_setFrame, local);
         Call3(st->fn_objc_msgSend, (uint64_t)backdrop, (uint64_t)st->sel_setHidden, (uint64_t)isFullScreen);
     }
     if (gloss) {
         // Pure 0x4e50 white-glass gradient fills everything above the 1pt bottom hairline (matches CoreUI DrawMenuBar).
-        CallRectArg(st->fn_objc_msgSend, (uint64_t)gloss, (uint64_t)st->sel_setFrame, gFrame);
+        CallRectArg(st->fn_objc_msgSend, (uint64_t)gloss, (uint64_t)st->sel_setFrame, glossFrame);
         Call3(st->fn_objc_msgSend, (uint64_t)gloss, (uint64_t)st->sel_setHidden, (uint64_t)isFullScreen);
     }
     if (hairline) {
-        WSRect hFrame = { bounds.x, flipped ? (bounds.y + bounds.h - 1.0) : bounds.y, bounds.w, 1.0 };
-        CallRectArg(st->fn_objc_msgSend, (uint64_t)hairline, (uint64_t)st->sel_setFrame, hFrame);
+        WSRect hairlineFrame = {bounds.x, flipped ? bounds.y + glossHeight : bounds.y, bounds.w, hairlineHeight};
+        CallRectArg(st->fn_objc_msgSend, (uint64_t)hairline, (uint64_t)st->sel_setFrame, hairlineFrame);
         Call3(st->fn_objc_msgSend, (uint64_t)hairline, (uint64_t)st->sel_setHidden, (uint64_t)isFullScreen);
     }
 

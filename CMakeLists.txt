@@ -64,9 +64,25 @@ target_compile_options(LionessSpotlight PRIVATE -fobjc-arc -Wno-deprecated-decla
 target_link_libraries(LionessSpotlight PRIVATE LionessClient LionessMenuClient
     "-framework AppKit" "-framework CoreServices" "-framework CoreText")
 
-add_library(LionessMenus SHARED Dylib/LionessMenus.mm)
+add_executable(LionessMenuExtras MACOSX_BUNDLE
+    Tools/LionessMenuExtras.m
+    Tools/MenuExtras/Artwork.m
+    Tools/MenuExtras/Hardware.m
+    Tools/MenuExtras/Menus.m
+    Tools/MenuExtras/Presentation.m)
+set_target_properties(LionessMenuExtras PROPERTIES
+    OSX_ARCHITECTURES arm64
+    MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/Package/MenuExtras-Info.plist")
+target_compile_options(LionessMenuExtras PRIVATE -fobjc-arc -Wno-deprecated-declarations)
+target_link_libraries(LionessMenuExtras PRIVATE
+    LionessClient LionessMenuClient
+    "-framework AppKit" "-framework CoreText"
+    "-framework AudioToolbox" "-framework CoreAudio"
+    "-framework CoreBluetooth" "-framework CoreWLAN" "-framework IOBluetooth" "-framework IOKit")
+
+add_library(LionessMenus SHARED Dylib/LionessMenus.mm Dylib/LionessLocalMenus.mm)
 target_compile_options(LionessMenus PRIVATE -fobjc-arc -fvisibility=hidden -Wno-deprecated-declarations)
-target_link_libraries(LionessMenus PRIVATE LionessMenuClient
+target_link_libraries(LionessMenus PRIVATE LionessMenuClient LionessClient
     "-framework AppKit" "-framework QuartzCore" "-framework CoreGraphics")
 
 # Dobby, pinned. Its symbol resolver finds SwiftUI's unexported functions.
@@ -80,13 +96,18 @@ FetchContent_Declare(Dobby
 FetchContent_MakeAvailable(Dobby)
 
 # LionLayout.m and ZKSwizzle come from MacOSXArt, which is written for ARC.
-add_library(LionessAqua SHARED Dylib/LionessAqua.mm Dylib/LionessSheets.mm Dylib/LionLayout.m Dylib/ZKSwizzle.m)
+add_library(LionessAqua SHARED
+    Dylib/LionessAqua.mm
+    Dylib/LionessSheets.mm
+    Dylib/LionessFinderThumbnails.mm
+    Dylib/LionLayout.m
+    Dylib/ZKSwizzle.m)
 set_source_files_properties(Dylib/LionLayout.m Dylib/ZKSwizzle.m PROPERTIES COMPILE_OPTIONS "-fobjc-arc;-w;-fmodules")
 target_link_libraries(LionessAqua PRIVATE LionessClient dobby_static
-    "-framework AppKit" "-framework QuartzCore" "-framework CoreText" "-lc++")
+    "-framework AppKit" "-framework QuartzCore" "-framework CoreText" "-framework ImageIO" "-lc++")
 target_compile_options(LionessAqua PRIVATE -fvisibility=hidden -Wno-deprecated-declarations)
 set_source_files_properties(Dylib/LionessAqua.mm PROPERTIES COMPILE_OPTIONS "-fno-objc-arc")
-set_source_files_properties(Dylib/LionessSheets.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+set_source_files_properties(Dylib/LionessSheets.mm Dylib/LionessFinderThumbnails.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 
 add_library(DockFixes SHARED Dylib/DockFixes.mm)
 target_link_libraries(DockFixes PRIVATE "-framework AppKit" "-framework QuartzCore" "-framework CoreText" "-framework ImageIO" "-lc++")

@@ -5,7 +5,7 @@
 // 3. Dock fan stack (DOCKStackFanItemLayer): dark translucent capsule pills behind white item labels.
 
 #import <AppKit/AppKit.h>
-#import <CoreText/CoreText.h>
+#import "../Shared/MountainLionFonts.h"
 #import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -151,11 +151,20 @@ NSString *LabelStringForLayer(id labelLayer) {
     return nil;
 }
 
+NSFont *dockLabelFont() {
+    static NSFont *font;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        constexpr CGFloat pointSize = 13.5;
+        font = mountainLionFont(@"LucidaGrande-Bold", pointSize) ?: [NSFont boldSystemFontOfSize:pointSize];
+    });
+    return font;
+}
+
 CGImageRef CreateDockLabelImage(NSString *text, DockEdge edge, CGFloat scale, CGSize *outSize) {
     if (scale < 1.0) scale = 2.0;
 
-    NSFont *font = [NSFont fontWithName:@"LucidaGrande-Bold" size:13.5]
-                ?: [NSFont boldSystemFontOfSize:13.5];
+    NSFont *font = dockLabelFont();
 
     NSShadow *textShadow = [NSShadow new];
     textShadow.shadowColor = [NSColor colorWithCalibratedWhite:0.0 alpha:0.80];
@@ -258,7 +267,7 @@ CGImageRef CreateDockLabelImage(NSString *text, DockEdge edge, CGFloat scale, CG
     return image;
 }
 
-void ApplyMountainLionLabel(CALayer *labelLayer) {
+void ApplyMountainLionLabel(CALayer *labelLayer, CGFloat scale = 0.0) {
     NSString *text = LabelStringForLayer(labelLayer);
     if (!text.length) return;
 
@@ -286,7 +295,7 @@ void ApplyMountainLionLabel(CALayer *labelLayer) {
     labelLayer.shadowOpacity = 0.0;
     labelLayer.masksToBounds = NO;
 
-    CGFloat scale = labelLayer.contentsScale >= 1.0 ? labelLayer.contentsScale : 2.0;
+    if (scale < 1.0) scale = overlay.contents ? overlay.contentsScale : labelLayer.contentsScale;
     CGSize sz = CGSizeZero;
     CGImageRef img = CreateDockLabelImage(text, CurrentDockEdge(), scale, &sz);
     if (img) {
@@ -318,7 +327,7 @@ void HookLabelUpdateBg(id self, SEL _cmd) {
 void (*gOrigLabelUpdateImg)(id, SEL, float, long long);
 void HookLabelUpdateImg(id self, SEL _cmd, float scale, long long orientation) {
     gOrigLabelUpdateImg(self, _cmd, scale, orientation);
-    ApplyMountainLionLabel((CALayer *)self);
+    ApplyMountainLionLabel((CALayer *)self, scale);
 }
 
 // -----------------------------------------------------------------------------
