@@ -233,6 +233,11 @@ static BOOL enumerateMethods(Class destination, Class source) {
         Method method = methodList[i];
         SEL selector  = method_getName(method);
         NSString *methodName = NSStringFromSelector(selector);
+
+        if (class_isMetaClass(destination) &&
+            (sel_isEqual(selector, @selector(load)) || sel_isEqual(selector, @selector(initialize)))) {
+            continue;
+        }
         
         // Don't do anything with the unconditional swizzle
         if (sel_isEqual(selector, @selector(_ZK_unconditionallySwizzle)) ||

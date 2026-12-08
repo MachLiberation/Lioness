@@ -76,6 +76,22 @@ typedef struct {
 
 #define LIONESS_PADDING 8
 
+#define LIONESS_MSG_THUMBNAIL 0x4c494f04
+#define LIONESS_MAX_THUMBNAIL_PIXELS 1024
+
+typedef struct {
+    mach_msg_header_t header;
+    mach_msg_body_t body;
+    mach_msg_ool_descriptor_t pixels;
+    uint32_t width, height;
+    uint32_t iconWidth, iconHeight, scale;
+} LionessThumbnailMessage;
+
+typedef struct {
+    LionessReplyMessage image;
+    uint32_t contentX, contentY, contentWidth, contentHeight;
+} LionessThumbnailReply;
+
 // Mountain Lion's sheet effect: CoreGraphics' own MetalSheetProgress, run in the guest against a stand-in for the window
 // server. The reply's descriptor is a binary property list, one array of operations per progress value asked for, then one
 // for the release; `info.rowBytes` is its length. An operation is a dictionary with "op" (move, warp, order, alpha, new,

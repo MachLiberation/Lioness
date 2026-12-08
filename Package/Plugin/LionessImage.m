@@ -12,6 +12,7 @@ static const char *const kCoreUIMD5 = "321891e887e4c674a4d1667fad9427f8";   // a
 static NSString *const kApplePage = @"https://support.apple.com/en-us/106387";
 
 static BOOL ExistingRootIsGood(void) {
+    if (![NSFileManager.defaultManager fileExistsAtPath:@"/Library/Lioness/ml-root/.lioness-menu-extras-complete"]) return NO;
     NSData *data = [NSData dataWithContentsOfFile:kRootCoreUI options:NSDataReadingMappedIfSafe error:nil];
     if (!data) return NO;
     unsigned char digest[CC_MD5_DIGEST_LENGTH];

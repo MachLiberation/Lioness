@@ -34,13 +34,6 @@ com.apple.DiskArbitration.diskarbitrationd
 com.apple.DiskArbitration
 fskitd
 storagekitd
-SystemUIServer
-ControlCenter
-NotificationCenter
-TextInputMenuAgent
-WiFiAgent
-WeatherMenu
-AirPlayUIAgent
 coreduetd
 syslogd
 thermalmonitord

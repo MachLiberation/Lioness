@@ -84,6 +84,60 @@ root_good() {
         [ -f "$1/System/Library/CoreServices/SystemVersion.plist" ]
 }
 
+menu_assets_good() {
+    for f in \
+        "System/Library/CoreServices/Menu Extras/Battery.menu/Contents/Resources/BatteryEmpty.pdf" \
+        "System/Library/CoreServices/Menu Extras/Battery.menu/Contents/Resources/BatteryLevelCapB-L.pdf" \
+        "System/Library/CoreServices/Menu Extras/Battery.menu/Contents/Resources/BatteryLevelCapB-M.pdf" \
+        "System/Library/CoreServices/Menu Extras/Battery.menu/Contents/Resources/BatteryLevelCapB-R.pdf" \
+        "System/Library/CoreServices/Menu Extras/Battery.menu/Contents/Resources/BatteryCharging.pdf" \
+        "System/Library/CoreServices/Menu Extras/Battery.menu/Contents/Resources/BatteryCharged.pdf" \
+        "System/Library/CoreServices/Menu Extras/Battery.menu/Contents/Resources/BatteryNone.pdf" \
+        "System/Library/CoreServices/Menu Extras/Bluetooth.menu/Contents/Resources/Bluetooth_Idle.pdf" \
+        "System/Library/CoreServices/Menu Extras/Bluetooth.menu/Contents/Resources/Bluetooth_Off.pdf" \
+        "System/Library/CoreServices/Menu Extras/Clock.menu/Contents/Resources/Clock.pdf" \
+        "System/Library/CoreServices/Menu Extras/Displays.menu/Contents/Resources/display.pdf" \
+        "System/Library/CoreServices/Menu Extras/Eject.menu/Contents/Resources/Eject.pdf" \
+        "System/Library/CoreServices/Menu Extras/TimeMachine.menu/Contents/Resources/TMRotatingArrow.pdf" \
+        "System/Library/CoreServices/Menu Extras/Volume.menu/Contents/Resources/Volume1.pdf" \
+        "System/Library/CoreServices/Menu Extras/Volume.menu/Contents/Resources/Volume2.pdf" \
+        "System/Library/CoreServices/Menu Extras/Volume.menu/Contents/Resources/Volume3.pdf" \
+        "System/Library/CoreServices/Menu Extras/Volume.menu/Contents/Resources/Volume4.pdf" \
+        "System/Library/CoreServices/NotificationCenter.app/Contents/Resources/menuitemNormal.tiff" \
+        "System/Library/CoreServices/NotificationCenter.app/Contents/Resources/menuitemPressed.tiff" \
+        "System/Library/CoreServices/Search.bundle/Contents/Resources/MDSearchMenuIcon.pdf" \
+        "System/Library/PrivateFrameworks/CoreWLANKit.framework/Resources/AirPortOff.pdf" \
+        "System/Library/PrivateFrameworks/CoreWLANKit.framework/Resources/AirPort0.pdf" \
+        "System/Library/PrivateFrameworks/CoreWLANKit.framework/Resources/AirPort1.pdf" \
+        "System/Library/PrivateFrameworks/CoreWLANKit.framework/Resources/AirPort2.pdf" \
+        "System/Library/PrivateFrameworks/CoreWLANKit.framework/Resources/AirPort3.pdf" \
+        "System/Library/Fonts/Base/LucidaGrande.ttc"; do
+        [ -f "$1/$f" ] || return 1
+    done
+}
+
+installed_root_good() {
+    root_good "$1" && [ -f "$1/.lioness-menu-extras-complete" ] && menu_assets_good "$1"
+}
+
+extract_menu_assets() {
+    package="$1" out="$2"
+    stage=""
+    result=0
+
+    [ -f "$package" ] || return 1
+    stage=$(mktemp -d "$WORK/menu-assets.XXXXXX") || return 1
+    xar -xf "$package" -C "$stage" Payload &&
+        tar -xf "$stage/Payload" -C "$out" \
+            --include './System/Library/CoreServices/Search.bundle/Contents/Resources/MDSearchMenuIcon.pdf' \
+            --include './System/Library/CoreServices/NotificationCenter.app/Contents/Resources/menuitemNormal.tiff' \
+            --include './System/Library/CoreServices/NotificationCenter.app/Contents/Resources/menuitemPressed.tiff' \
+            --include './System/Library/CoreServices/Menu Extras' \
+            --include './System/Library/PrivateFrameworks/CoreWLANKit.framework' || result=$?
+    rm -rf "$stage"
+    return "$result"
+}
+
 extract() {   # image out
     image=$1; out=$2
     [ -r "$image" ] || fail "cannot read $image. If it is in Downloads, Desktop or Documents, macOS may be keeping this job out: move it to /Users/Shared and try again."
@@ -117,6 +171,11 @@ extract() {   # image out
 
     say "copying the system files"
     mkdir -p "$out"
+
+    extras="System/Library/CoreServices/Menu Extras"
+    ditto --norsrc "$base/$extras" "$out/$extras" || fail "could not copy the BaseSystem Menu Extras."
+    extract_menu_assets "$esd/Packages/Essentials.pkg" "$out" || fail "could not extract Mountain Lion Menu Extras and menu artwork."
+
     for d in usr/lib usr/share/icu bin sbin System/Library/Frameworks System/Library/PrivateFrameworks \
              System/Library/CoreServices/SystemVersion.plist System/Library/Fonts "System/Library/Keyboard Layouts" \
              System/Library/ColorSync System/Library/CoreServices/CoreTypes.bundle; do
@@ -126,6 +185,8 @@ extract() {   # image out
     done
     detach_all
     root_good "$out" || fail "the copied files are incomplete."
+    menu_assets_good "$out" || fail "the copied Mountain Lion menu files are incomplete."
+    touch "$out/.lioness-menu-extras-complete" || fail "could not mark the Mountain Lion files as complete."
 }
 
 prepare_root() {   # What appkitd expects beyond Apple's files.
@@ -159,7 +220,9 @@ activate() {   # The tweak and the daemon go on only now, so no app is ever inje
     launchctl bootout system/com.lioness.skylightaugmentord 2>/dev/null
     u=$(console_uid) || u=""
     if [ -n "$u" ]; then
-        launchctl bootout "gui/$u/com.lioness.menud" 2>/dev/null || true
+        for service in com.lioness.menud com.lioness.menu-extras; do
+            launchctl bootout "gui/$u/$service" 2>/dev/null || true
+        done
     fi
     rm -f /private/var/ammonia/core/tweaks/.com.lioness.appkitd.token /private/var/ammonia/core/tweaks/libLionessAqua.dylib.whitelist /private/var/ammonia/core/tweaks/libLionessAqua.whitelist
     # Pre-create writable sandbox token file for the user-session lionessmenud LaunchAgent.
@@ -169,9 +232,14 @@ activate() {   # The tweak and the daemon go on only now, so no app is ever inje
     install_atomically "$HOME_DIR/libLionessAqua.dylib.blacklist" "$tweaks/libLionessAqua.dylib.blacklist" 644 || fail "could not install the blacklist."
     install_atomically "$HOME_DIR/tweak/libLionessMenus.dylib" "$tweaks/libLionessMenus.dylib" 755 || fail "could not install the menu tweak."
     install_atomically "$HOME_DIR/libLionessMenus.dylib.blacklist" "$tweaks/libLionessMenus.dylib.blacklist" 644 || fail "could not install the menu blacklist."
+    install_atomically "$HOME_DIR/libDockFixes.dylib.blacklist" "$tweaks/libDockFixes.dylib.blacklist" 644 || fail "could not install the Dock blacklist."
+    install_atomically "$HOME_DIR/tweak/libDockFixes.dylib" "$tweaks/libDockFixes.dylib" 755 || fail "could not install the Dock tweak."
     install_atomically "$HOME_DIR/com.lioness.appkitd.plist" /Library/LaunchDaemons/com.lioness.appkitd.plist 644 || fail "could not install the daemon."
     install_atomically "$HOME_DIR/com.lioness.skylightaugmentord.plist" /Library/LaunchDaemons/com.lioness.skylightaugmentord.plist 644 || fail "could not install skylightaugmentord."
-    install_atomically "$HOME_DIR/com.lioness.menud.plist" /Library/LaunchAgents/com.lioness.menud.plist 644 || fail "could not install lionessmenud."
+    for service in com.lioness.menud com.lioness.menu-extras; do
+        install_atomically "$HOME_DIR/$service.plist" "/Library/LaunchAgents/$service.plist" 644 ||
+            fail "could not install $service."
+    done
     launchctl enable system/com.lioness.appkitd 2>/dev/null || true
     launchctl enable system/com.lioness.skylightaugmentord 2>/dev/null || true
     launchctl bootstrap system /Library/LaunchDaemons/com.lioness.appkitd.plist || fail "could not start com.lioness.appkitd."
@@ -179,6 +247,7 @@ activate() {   # The tweak and the daemon go on only now, so no app is ever inje
     if [ -n "$u" ]; then
         launchctl enable "gui/$u/com.lioness.menud" 2>/dev/null || true
         launchctl bootstrap "gui/$u" /Library/LaunchAgents/com.lioness.menud.plist || say "note: com.lioness.menud will start at next login"
+        launchctl bootstrap "gui/$u" /Library/LaunchAgents/com.lioness.menu-extras.plist || say "note: Menu Extras will start at next login"
     fi
 }
 
@@ -188,7 +257,7 @@ setup() {   # download | keep | image path
     image=""
     case "$what" in
     keep)
-        root_good "$ROOT_DIR" || fail "there is no usable Mountain Lion root to keep."
+        installed_root_good "$ROOT_DIR" || fail "the existing Mountain Lion files need to be refreshed from the installer image."
         ;;
     download)
         need_space 11
@@ -235,7 +304,7 @@ case "${1:-}" in
     say "done: $(du -sh "$3" | cut -f1) in $3"
     ;;
 --check)
-    root_good "$ROOT_DIR"
+    installed_root_good "$ROOT_DIR"
     ;;
 --job)
     IN_JOB=1

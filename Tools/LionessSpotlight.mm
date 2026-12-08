@@ -8,19 +8,18 @@
 
 #import <Cocoa/Cocoa.h>
 #import <CoreServices/CoreServices.h>
-#import <CoreText/CoreText.h>
 #import "../Client/LionessMenuClient.h"
 #import "../Shared/MenuProtocol.h"
+#import "../Shared/MountainLionFonts.h"
+#import "../Shared/SpotlightArtwork.h"
+#import "../Shared/StatusMenuPlacement.h"
 
 static NSFont *gSLRegular = nil;
 static NSFont *gSLBold = nil;
 static NSFont *gSLCategory = nil;
 
 static void LoadMountainLionSpotlightFonts(void) {
-    NSString *ttc = @"/Library/Lioness/ml-root/System/Library/Fonts/LucidaGrande.ttc";
-    if ([[NSFileManager defaultManager] fileExistsAtPath:ttc]) {
-        CTFontManagerRegisterFontsForURL((__bridge CFURLRef)[NSURL fileURLWithPath:ttc], kCTFontManagerScopeProcess, NULL);
-    }
+    registerMountainLionFonts(installedMountainLionRoot);
     gSLRegular  = [NSFont fontWithName:@"LucidaGrande" size:13.0] ?: [NSFont systemFontOfSize:13.0];
     gSLBold     = [NSFont fontWithName:@"LucidaGrande-Bold" size:13.0] ?: [NSFont boldSystemFontOfSize:13.0];
     gSLCategory = [NSFont fontWithName:@"LucidaGrande" size:12.0] ?: [NSFont systemFontOfSize:12.0];
@@ -147,9 +146,11 @@ static BOOL SpotlightMenuOpen = NO;
     (void)dirtyRect;
     NSGradient *g = [[NSGradient alloc] initWithStartingColor:RGB(105, 126, 237) endingColor:RGB(66, 93, 234)];
     [g drawInRect:self.bounds angle:-90.0];
-    NSImage *glass = [NSImage imageWithSystemSymbolName:@"magnifyingglass" accessibilityDescription:nil];
-    NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:14.0 weight:NSFontWeightSemibold];
-    glass = [[glass imageWithSymbolConfiguration:cfg] copy];
+    NSImage *glass = spotlightMenuGlyph();
+    if (!glass) {
+        NSImageSymbolConfiguration *configuration = [NSImageSymbolConfiguration configurationWithPointSize:14.0 weight:NSFontWeightSemibold];
+        glass = [[NSImage imageWithSystemSymbolName:@"magnifyingglass" accessibilityDescription:nil] imageWithSymbolConfiguration:configuration];
+    }
     if (glass) {
         NSSize sz = glass.size;
         NSRect r = NSMakeRect(floor(NSMidX(self.bounds) - sz.width / 2), floor(NSMidY(self.bounds) - sz.height / 2), sz.width, sz.height);
@@ -369,9 +370,11 @@ static CGFloat RowHeight(SLRowKind k) { return k == SLRowSeparator ? kSLGapH : k
     [self.canvas addSubview:self.searchField];
     self.panel.contentView = self.canvas;
 
-    self.iconPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 30, 24)
+    NSRect iconFrame = [self iconHighlightRect];
+    self.iconPanel = [[NSPanel alloc] initWithContentRect:iconFrame
                                                 styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
-                                                  backing:NSBackingStoreBuffered defer:YES];
+                                                  backing:NSBackingStoreBuffered
+                                                    defer:YES];
     self.iconPanel.opaque = NO;
     self.iconPanel.backgroundColor = NSColor.clearColor;
     self.iconPanel.hasShadow = NO;
@@ -379,7 +382,7 @@ static CGFloat RowHeight(SLRowKind k) { return k == SLRowSeparator ? kSLGapH : k
     self.iconPanel.level = kCGPopUpMenuWindowLevel;
     self.iconPanel.animationBehavior = NSWindowAnimationBehaviorNone;
     self.iconPanel.collectionBehavior = self.panel.collectionBehavior;
-    self.iconPanel.contentView = [[SpotlightIconView alloc] initWithFrame:NSMakeRect(0, 0, 30, 24)];
+    self.iconPanel.contentView = [[SpotlightIconView alloc] initWithFrame:NSMakeRect(0, 0, NSWidth(iconFrame), NSHeight(iconFrame))];
 }
 
 - (void)noteStatusItemRect:(id)object {
@@ -401,8 +404,9 @@ static CGFloat RowHeight(SLRowKind k) { return k == SLRowSeparator ? kSLGapH : k
 - (NSRect)iconHighlightRect {
     NSScreen *scr = [self targetScreen];
     NSRect sf = scr.frame;
-    if (NSIsEmptyRect(self.statusItemRect)) return NSMakeRect(NSMaxX(sf) - 52.0, NSMaxY(sf) - 24.0, 30.0, 24.0);
-    return NSMakeRect(round(NSMinX(self.statusItemRect)), NSMaxY(sf) - 24.0, round(NSWidth(self.statusItemRect)), 24.0);
+    CGFloat height = revealedMenuBarHeight(scr, NSStatusBar.systemStatusBar.thickness);
+    if (NSIsEmptyRect(self.statusItemRect)) return NSMakeRect(NSMaxX(sf) - 52.0, NSMaxY(sf) - height, 30.0, height);
+    return NSMakeRect(round(NSMinX(self.statusItemRect)), NSMaxY(sf) - height, round(NSWidth(self.statusItemRect)), height);
 }
 
 - (void)updatePanelFrame {
@@ -417,7 +421,7 @@ static CGFloat RowHeight(SLRowKind k) { return k == SLRowSeparator ? kSLGapH : k
     // Right edge flush with the magnifier's highlight, top flush under the 24pt bar.
     NSRect icon = [self iconHighlightRect];
     CGFloat x = MIN(NSMaxX(icon), NSMaxX(sf)) - kSLWidth;
-    NSRect f = NSMakeRect(round(MAX(NSMinX(sf), x)), NSMaxY(sf) - 24.0 - ceil(totalH), kSLWidth, ceil(totalH));
+    NSRect f = NSMakeRect(round(MAX(NSMinX(sf), x)), NSMinY(icon) - ceil(totalH), kSLWidth, ceil(totalH));
     self.canvas.rows = [self.rows copy];
     self.canvas.selectedRow = self.selectedRow;
     [self.panel setFrame:f display:NO];

@@ -555,7 +555,10 @@ struct PayloadLayout {
 };
 
 static bool LocatePayloadSection(PayloadLayout *out) {
-    const struct mach_header_64 *selfHdr = (const struct mach_header_64 *)_dyld_get_image_header(0);
+    const uintptr_t su = StripPtr((const void *)LionessWSPayloadSolUpdateEntry);
+    Dl_info image = {};
+    if (!dladdr(reinterpret_cast<const void *>(su), &image)) return false;
+    const auto *selfHdr = static_cast<const mach_header_64 *>(image.dli_fbase);
     unsigned long sectSz = 0;
     const uint8_t *sectData = getsectiondata(selfHdr, "__TEXT", "__ws_payload", &sectSz);
     if (!sectData || sectSz == 0 || sectSz > WS_PAYLOAD_PAGE_SZ - 0x200) {
@@ -563,7 +566,6 @@ static bool LocatePayloadSection(PayloadLayout *out) {
         return false;
     }
     uintptr_t base = (uintptr_t)sectData;
-    uintptr_t su = (uintptr_t)StripPtr((const void *)LionessWSPayloadSolUpdateEntry);
     uintptr_t sr = (uintptr_t)StripPtr((const void *)LionessWSPayloadSolReshapeEntry);
     uintptr_t qu = (uintptr_t)StripPtr((const void *)LionessWSPayloadQfaUpdateEntry);
     uintptr_t qr = (uintptr_t)StripPtr((const void *)LionessWSPayloadQfaReshapeEntry);
@@ -594,6 +596,10 @@ static bool ReadOriginalPrologue16(mach_port_t task, uint64_t remoteFn, size_t t
     mach_vm_size_t got = 0;
     return mach_vm_read_overwrite(task, remoteFn, 16, (mach_vm_address_t)out16, &got) == KERN_SUCCESS && got == 16;
 }
+
+static constexpr uint32_t kCompactMenuBarHeight = 22;
+
+static constexpr uint32_t moveMenuBarHeightToRegister(uint32_t reg) { return 0x52800000U | (kCompactMenuBarHeight << 5) | reg; }
 
 static bool AugmentTask(mach_port_t task, pid_t pid, const SkyLightTargets &t,
                         const uint8_t barPixels2x[WS_BAR_BYTES_2X], bool isRealWindowServer) {
@@ -630,6 +636,11 @@ static bool AugmentTask(mach_port_t task, pid_t pid, const SkyLightTargets &t,
     uint64_t remoteCAMgr    = t.ca_manager ? ((uint64_t)t.ca_manager + (uint64_t)delta) : 0;
     uint64_t remoteInvSeed  = t.invalidate_state_seed ? ((uint64_t)t.invalidate_state_seed + (uint64_t)delta) : 0;
 
+    WSRemoteState state = {};
+    state.blurRadius = 0.0f; // Crisp Mountain Lion glass blur behind pure SArtFile 0x4e50 veil
+    state.saturationAmount = 1.0f;
+    state.brightnessLift = 0.0f; // Keeps bar luminous white-silver even over dark wallpapers
+
     // Idempotency check: if already running current WS_STATE_VERSION, refresh pixels & tuning and print live stats.
     uint64_t probeFn = remoteQfaUpd ? remoteQfaUpd : remoteSolUpd;
     uint64_t existingTarget = 0;
@@ -639,11 +650,15 @@ static bool AugmentTask(mach_port_t task, pid_t pid, const SkyLightTargets &t,
         mach_vm_size_t got = 0;
         if (mach_vm_read_overwrite(task, existingStateAddr, sizeof(cur), (mach_vm_address_t)&cur, &got) == KERN_SUCCESS &&
             cur.magic == WS_STATE_MAGIC && cur.version == WS_STATE_VERSION) {
-            mach_vm_write(task, existingStateAddr + offsetof(WSRemoteState, barPixels2x),
-                          (vm_offset_t)barPixels2x, WS_BAR_BYTES_2X);
             uint32_t nextGen = cur.configGen + 1;
-            mach_vm_write(task, existingStateAddr + offsetof(WSRemoteState, configGen),
-                          (vm_offset_t)&nextGen, sizeof(nextGen));
+            constexpr size_t tuningOffset = offsetof(WSRemoteState, blurRadius);
+            constexpr size_t tuningSize = offsetof(WSRemoteState, shadowDensity) - tuningOffset;
+            if (mach_vm_write(task, existingStateAddr + tuningOffset, (vm_offset_t)&state.blurRadius, tuningSize) != KERN_SUCCESS ||
+                mach_vm_write(task, existingStateAddr + offsetof(WSRemoteState, barPixels2x), (vm_offset_t)barPixels2x, WS_BAR_BYTES_2X) != KERN_SUCCESS ||
+                mach_vm_write(task, existingStateAddr + offsetof(WSRemoteState, configGen), (vm_offset_t)&nextGen, sizeof(nextGen)) != KERN_SUCCESS) {
+                fprintf(stderr, "skylightaugmentord: could not refresh menu bar for pid %d\n", pid);
+                return false;
+            }
             fprintf(stderr, "skylightaugmentord: pid %d already augmented v%u (sol=%u/%u qfa=%u/%u styled=%u bounds=%ux%u flags=0x%x); refreshed\n",
                     pid, cur.version, cur.solUpdateCount, cur.solReshapeCount,
                     cur.qfaUpdateCount, cur.qfaReshapeCount, cur.styledCount,
@@ -706,17 +721,12 @@ static bool AugmentTask(mach_port_t task, pid_t pid, const SkyLightTargets &t,
     }
 
     // Build Page 1 locally: WSRemoteState.
-    WSRemoteState state;
-    memset(&state, 0, sizeof(state));
     state.magic            = WS_STATE_MAGIC;
     state.version          = WS_STATE_VERSION;
     state.enabled          = 1;
     state.configGen        = 1;
     state.solOffsets       = t.solOffsets;
     state.qfaOffsets       = t.qfaOffsets;
-    state.blurRadius       = 8.0f;   // Crisp Mountain Lion glass blur behind pure SArtFile 0x4e50 veil
-    state.saturationAmount = 1.10f;
-    state.brightnessLift   = 0.16f;  // Keeps bar luminous white-silver even over dark wallpapers
     state.shadowDensity    = 0.75f;  // Lush Mountain Lion CoreGraphics drop shadow density
     state.zBackdrop        = -200.0;
     state.zGloss           = -199.0;
@@ -849,8 +859,8 @@ static bool AugmentTask(mach_port_t task, pid_t pid, const SkyLightTargets &t,
             if (mach_vm_read_overwrite(task, remoteHBlk, sizeof(insns), (mach_vm_address_t)insns, &got) == KERN_SUCCESS) {
                 if ((insns[4] == 0x52800308U && insns[5] == 0x528003c9U) ||
                     (insns[4] == 0x528002c8U && insns[5] == 0x528002c9U)) {
-                    uint32_t h24[2] = { 0x52800308U /* mov w8, #24 */, 0x52800309U /* mov w9, #24 */ };
-                    addOp(remoteHBlk + 4 * 4, h24, 8, false);
+                    uint32_t heightInstructions[] = {moveMenuBarHeightToRegister(8) /* mov w8, #24 */, moveMenuBarHeightToRegister(9) /* mov w9, #24 */};
+                    addOp(remoteHBlk + 4 * sizeof(uint32_t), heightInstructions, sizeof(heightInstructions), false);
                 }
             }
         }
@@ -859,8 +869,8 @@ static bool AugmentTask(mach_port_t task, pid_t pid, const SkyLightTargets &t,
             if (mach_vm_read_overwrite(task, remoteDispH, sizeof(insns), (mach_vm_address_t)insns, &got) == KERN_SUCCESS) {
                 for (int k = 0; k < 40; k++) {
                     if (insns[k] == 0xb941f913U) { // ldr w19, [x8, #0x1f8]
-                        uint32_t mov24 = 0x52800313U; // mov w19, #24
-                        addOp(remoteDispH + (uint64_t)k * 4, &mov24, 4, false);
+                        uint32_t heightInstruction = moveMenuBarHeightToRegister(19); // mov w19, #24
+                        addOp(remoteDispH + (uint64_t)k * 4, &heightInstruction, sizeof(heightInstruction), false);
                         break;
                     }
                 }
@@ -871,8 +881,8 @@ static bool AugmentTask(mach_port_t task, pid_t pid, const SkyLightTargets &t,
             if (mach_vm_read_overwrite(task, remotePkgH, sizeof(insns), (mach_vm_address_t)insns, &got) == KERN_SUCCESS) {
                 for (int k = 0; k < 12; k++) {
                     if (insns[k] == 0xb9402800U) { // ldr w0, [x0, #0x28]
-                        uint32_t mov24 = 0x52800300U; // mov w0, #24
-                        addOp(remotePkgH + (uint64_t)k * 4, &mov24, 4, false);
+                        uint32_t heightInstruction = moveMenuBarHeightToRegister(0); // mov w0, #24
+                        addOp(remotePkgH + (uint64_t)k * 4, &heightInstruction, sizeof(heightInstruction), false);
                         break;
                     }
                 }
@@ -883,8 +893,8 @@ static bool AugmentTask(mach_port_t task, pid_t pid, const SkyLightTargets &t,
             if (mach_vm_read_overwrite(task, remotePkgB, sizeof(insns), (mach_vm_address_t)insns, &got) == KERN_SUCCESS) {
                 for (int k = 0; k < 44; k++) {
                     if (insns[k] == 0xb9402816U) { // ldr w22, [x0, #0x28]
-                        uint32_t mov24 = 0x52800316U; // mov w22, #24
-                        addOp(remotePkgB + (uint64_t)k * 4, &mov24, 4, false);
+                        uint32_t heightInstruction = moveMenuBarHeightToRegister(22); // mov w22, #24
+                        addOp(remotePkgB + (uint64_t)k * 4, &heightInstruction, sizeof(heightInstruction), false);
                         break;
                     }
                 }
@@ -899,8 +909,10 @@ static bool AugmentTask(mach_port_t task, pid_t pid, const SkyLightTargets &t,
             if (mach_vm_read_overwrite(task, remotePkgReb, sizeof(insns), (mach_vm_address_t)insns, &got) == KERN_SUCCESS) {
                 for (int k = 0; k < 138; k++) {
                     if (insns[k] == 0xbd402800U && insns[k + 1] == 0x7e61d808U) { // ldr s0, [x0, #0x28]; ucvtf d8, d0
-                        uint32_t fmov24[2] = { 0x1e671008U /* fmov d8, #24.0 */, 0xd503201fU /* nop */ };
-                        addOp(remotePkgReb + (uint64_t)k * 4, fmov24, sizeof(fmov24), false);
+                        constexpr uint32_t moveHeightToD8 = 0x1e66d008U;
+                        constexpr uint32_t noOperation = 0xd503201fU;
+                        uint32_t heightInstructions[] = {moveHeightToD8 /* fmov d8, #24.0 */, noOperation /* nop */};
+                        addOp(remotePkgReb + (uint64_t)k * 4, heightInstructions, sizeof(heightInstructions), false);
                         break;
                     }
                 }
@@ -913,8 +925,8 @@ static bool AugmentTask(mach_port_t task, pid_t pid, const SkyLightTargets &t,
             if (mach_vm_read_overwrite(task, remoteMBBounds, sizeof(insns), (mach_vm_address_t)insns, &got) == KERN_SUCCESS) {
                 for (int k = 0; k < 72; k++) {
                     if (insns[k] == 0xb9402816U) { // ldr w22, [x0, #0x28]
-                        uint32_t mov24 = 0x52800316U; // mov w22, #24
-                        addOp(remoteMBBounds + (uint64_t)k * 4, &mov24, 4, false);
+                        uint32_t heightInstruction = moveMenuBarHeightToRegister(22); // mov w22, #24
+                        addOp(remoteMBBounds + (uint64_t)k * 4, &heightInstruction, sizeof(heightInstruction), false);
                     }
                 }
             }
@@ -926,8 +938,8 @@ static bool AugmentTask(mach_port_t task, pid_t pid, const SkyLightTargets &t,
             if (mach_vm_read_overwrite(task, scanBase, sizeof(insns), (mach_vm_address_t)insns, &got) == KERN_SUCCESS) {
                 for (int k = 0; k < 64; k++) {
                     if (insns[k] == 0xb941faf4U) { // ldr w20, [x23, #0x1f8]
-                        uint32_t mov24 = 0x52800314U; // mov w20, #24
-                        addOp(scanBase + (uint64_t)k * 4, &mov24, 4, false);
+                        uint32_t heightInstruction = moveMenuBarHeightToRegister(20); // mov w20, #24
+                        addOp(scanBase + (uint64_t)k * 4, &heightInstruction, sizeof(heightInstruction), false);
                         break;
                     }
                 }
@@ -938,8 +950,8 @@ static bool AugmentTask(mach_port_t task, pid_t pid, const SkyLightTargets &t,
             if (mach_vm_read_overwrite(task, remotePkgDispC, sizeof(insns), (mach_vm_address_t)insns, &got) == KERN_SUCCESS) {
                 for (int k = 0; k < 48; k++) {
                     if (insns[k] == 0xb941f808U) { // ldr w8, [x0, #0x1f8]
-                        uint32_t mov24 = 0x52800308U; // mov w8, #24
-                        addOp(remotePkgDispC + (uint64_t)k * 4, &mov24, 4, false);
+                        uint32_t heightInstruction = moveMenuBarHeightToRegister(8); // mov w8, #24
+                        addOp(remotePkgDispC + (uint64_t)k * 4, &heightInstruction, sizeof(heightInstruction), false);
                         break;
                     }
                 }
@@ -951,8 +963,8 @@ static bool AugmentTask(mach_port_t task, pid_t pid, const SkyLightTargets &t,
             if (mach_vm_read_overwrite(task, scanBase, sizeof(insns), (mach_vm_address_t)insns, &got) == KERN_SUCCESS) {
                 for (int k = 0; k < 46; k++) {
                     if (insns[k] == 0x1a961108U && insns[k + 1] == 0x14000007U) { // csel w8, w8, w22, ne; b +0x1c
-                        uint32_t mov24 = 0x52800308U; // mov w8, #24
-                        addOp(scanBase + (uint64_t)k * 4, &mov24, 4, false);
+                        uint32_t heightInstruction = moveMenuBarHeightToRegister(8); // mov w8, #24
+                        addOp(scanBase + (uint64_t)k * 4, &heightInstruction, sizeof(heightInstruction), false);
                         break;
                     }
                 }
@@ -978,8 +990,8 @@ static bool AugmentTask(mach_port_t task, pid_t pid, const SkyLightTargets &t,
         if (ops[i].required && !w) { ok = false; break; }
     }
     if (ok && isRealWindowServer && remoteHVar) {
-        uint32_t h24 = 24;
-        mach_vm_write(task, remoteHVar, (vm_offset_t)&h24, sizeof(h24));
+        uint32_t height = kCompactMenuBarHeight;
+        mach_vm_write(task, remoteHVar, (vm_offset_t)&height, sizeof(height));
     }
 
     susp.Resume();
@@ -1136,7 +1148,6 @@ static int RunSelfTestTarget(int rdFd, int wrFd) {
         id sub = ((id (*)(id, SEL, uint64_t))objc_msgSend)(subs, selObjAt, i);
         id nm = ((id (*)(id, SEL))objc_msgSend)(sub, selName);
         const char *cstr = nm ? ((const char *(*)(id, SEL))objc_msgSend)(nm, sel_registerName("UTF8String")) : "";
-        id flt = ((id (*)(id, SEL))objc_msgSend)(sub, selFilters);
         id cnt = ((id (*)(id, SEL))objc_msgSend)(sub, selContents);
         if (!strcmp(cstr, "lioness.ws.clip")) {
             id csubs = ((id (*)(id, SEL))objc_msgSend)(sub, selSublayers);

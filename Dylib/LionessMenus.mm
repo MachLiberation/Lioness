@@ -1,6 +1,5 @@
 // libLionessMenus.dylib: Separate Ammonia tweak target with a broader blacklist
-// (injects into Dock/DockHelper, MenuBarAgent, Siri AI/Spotlight, Finder, and all apps,
-// while leaving ControlCenter, NotificationCenter, and pre-existing menu bar extras untouched).
+// (injects into Dock/DockHelper, MenuBarAgent, Siri AI/Spotlight, Finder, and all apps).
 //
 // Redirects every menu entry point (contextual menus, popup menus, menu bar dropdowns,
 // Dock dark-bubble menus) to lionessmenud (com.lioness.menud) for authentic Mountain Lion
@@ -11,7 +10,11 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import "../Shared/MenuProtocol.h"
+#import "../Shared/SpotlightArtwork.h"
+#import "../Shared/EngravedCell.h"
+#import "../Shared/StatusItemMetrics.h"
 #import "../Client/LionessMenuClient.h"
+#import "../Shared/LocalMenuRenderer.h"
 
 #include <spawn.h>
 #include <stdio.h>
@@ -25,8 +28,7 @@ extern char **environ;
 // Process state & thread-local guards
 // ---------------------------------------------------------------------------
 
-static BOOL gIsDockHelper = NO;
-static BOOL gIsMenuBarAgent = NO;
+static BOOL gIsDockMenuHost = NO;
 static _Thread_local int tlInLionessMenu = 0;
 static _Thread_local int tlStatusItemDepth = 0;
 
@@ -143,6 +145,22 @@ static void Hook_Spotlight_dismiss(id self, SEL _cmd, NSInteger reason) {
     (void)self; (void)_cmd; (void)reason;
 }
 
+static void (*originalSpotlightUpdateVisibility)(id, SEL, BOOL);
+
+static void spotlightUpdateVisibility(id menuItem, SEL selector, BOOL visible) {
+    originalSpotlightUpdateVisibility(menuItem, selector, visible);
+    SEL statusItemSelector = sel_registerName("statusItem");
+    if (![menuItem respondsToSelector:statusItemSelector]) return;
+    NSStatusItem *item = ((id (*)(id, SEL))objc_msgSend)(menuItem, statusItemSelector);
+    engraveCell(item.button.cell, YES);
+    NSImage *glyph = spotlightMenuGlyph();
+    if (!glyph) return;
+    NSString *label = item.button.accessibilityLabel ?: item.button.image.accessibilityDescription;
+    item.button.image = glyph;
+    if (label.length) [item.button setAccessibilityLabel:label];
+    item.length = 36.0;
+}
+
 static void InstallSpotlightHooks(void) {
     NSArray<NSString *> *delegateClasses = @[
         @"_TtC7Siri_AI11AppDelegate",
@@ -162,6 +180,9 @@ static void InstallSpotlightHooks(void) {
     // Also hook SpotlightUI menu-item/key-command helpers if loaded
     Class menuItemCls = objc_getClass("SPUISpotlightMenuItem");
     if (menuItemCls) {
+        if (!originalSpotlightUpdateVisibility)
+            originalSpotlightUpdateVisibility =
+                (void (*)(id, SEL, BOOL))SwizzleInstance(menuItemCls, sel_registerName("updateMenuItemVisibility:"), (IMP)spotlightUpdateVisibility);
         SwizzleInstance(menuItemCls, NSSelectorFromString(@"toggleSpotlight:"), (IMP)Hook_Spotlight_toggle);
         SwizzleInstance(menuItemCls, NSSelectorFromString(@"menuItemClicked:"), (IMP)Hook_Spotlight_toggle);
     }
@@ -301,13 +322,18 @@ static void PopulateMenu(NSMenu *menu, BOOL isRoot) {
     }
 }
 
-static NSArray<NSDictionary *> *SerializeMenuItems(NSMenu *menu,
-                                                   NSInteger depth,
-                                                   NSInteger *nextId,
-                                                   NSMutableDictionary<NSNumber *, NSMenuItem *> *itemMap,
-                                                   NSMutableDictionary<NSNumber *, NSMenu *> *ownerMap) {
+static void copyMenuPadding(NSMenu *menu, NSMutableDictionary *options) {
+    SEL selector = sel_registerName("_hasPaddingOnEdge:");
+    if (![menu respondsToSelector:selector]) return;
+    auto hasPadding = (BOOL (*)(id, SEL, NSRectEdge))objc_msgSend;
+    if (!hasPadding(menu, selector, NSMinYEdge)) options[@"hasTopPadding"] = @NO;
+    if (!hasPadding(menu, selector, NSMaxYEdge)) options[@"hasBottomPadding"] = @NO;
+}
+
+static NSArray<NSDictionary *> *SerializeMenuItems(NSMenu *menu, NSInteger depth, NSInteger *nextId, NSMutableDictionary<NSNumber *, NSMenuItem *> *itemMap,
+                                                   NSMutableDictionary<NSNumber *, NSMenu *> *ownerMap, BOOL populate = YES) {
     if (!menu || depth > 5) return @[];
-    PopulateMenu(menu, depth == 0);
+    if (populate) PopulateMenu(menu, depth == 0);
 
     NSEventModifierFlags curMods = NSEvent.modifierFlags;
     BOOL optHeld = (curMods & NSEventModifierFlagOption) != 0;
@@ -384,10 +410,15 @@ static NSArray<NSDictionary *> *SerializeMenuItems(NSMenu *menu,
             }
         }
 
-        if (mi.hasSubmenu && mi.submenu && depth < 4) {
-            NSArray *sub = SerializeMenuItems(mi.submenu, depth + 1, nextId, itemMap, ownerMap);
-            if (sub.count > 0) {
-                d[@"submenu"] = sub;
+        if (mi.hasSubmenu && mi.submenu) {
+            if (gIsDockMenuHost && depth < 4) {
+                NSArray *submenu = SerializeMenuItems(mi.submenu, depth + 1, nextId, itemMap, ownerMap);
+                if (submenu.count) {
+                    d[@"submenu"] = submenu;
+                    copyMenuPadding(mi.submenu, d);
+                }
+            } else if (!gIsDockMenuHost) {
+                d[@"submenuId"] = @(itemId);
             }
         }
 
@@ -399,6 +430,48 @@ static NSArray<NSDictionary *> *SerializeMenuItems(NSMenu *menu,
         [arr removeLastObject];
     }
     return arr;
+}
+
+static NSDictionary *PresentSerializedMLMenu(NSDictionary *request, NSInteger *nextId, NSMutableDictionary<NSNumber *, NSMenuItem *> *itemMap,
+                                             NSMutableDictionary<NSNumber *, NSMenu *> *ownerMap) {
+    if ([request[@"style"] isEqualToString:@"dock"])
+        return LionessMenuServerIsReachable() ? LionessMenuPresent(request) : nil;
+
+    BOOL dynamic = NO;
+    for (NSDictionary *item in request[@"items"])
+        if (item[@"submenuId"]) {
+            dynamic = YES;
+            break;
+        }
+    if (!dynamic) {
+        NSDictionary *reply = LionessMenuServerIsReachable() ? LionessMenuPresent(request) : nil;
+        return reply ?: LionessPresentLocalMenu(request);
+    }
+    __block NSInteger sequence = *nextId;
+    NSMutableArray<NSMenu *> *opened = [NSMutableArray new];
+    @try {
+        return LionessPresentLocalMenuWithSubmenus(request, ^NSDictionary *(NSNumber *identifier) {
+            NSMenu *submenu = itemMap[identifier].submenu;
+            if (!submenu) return @{};
+            BOOL firstOpen = ![opened containsObject:submenu];
+            PopulateMenu(submenu, firstOpen);
+            if (firstOpen) [opened addObject:submenu];
+            NSArray *items = SerializeMenuItems(submenu, 1, &sequence, itemMap, ownerMap, NO);
+            NSMutableDictionary *response = [@{@"items" : items} mutableCopy];
+            copyMenuPadding(submenu, response);
+            return response;
+        });
+    } @finally {
+        *nextId = sequence;
+        for (NSMenu *submenu in opened.reverseObjectEnumerator) {
+            id<NSMenuDelegate> delegate = submenu.delegate;
+            @try {
+                if ([delegate respondsToSelector:@selector(menuDidClose:)]) [delegate menuDidClose:submenu];
+            } @catch (NSException *exception) {
+                (void)exception;
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -602,63 +675,96 @@ static BOOL PresentViaLionessMenudEx(NSMenu *menu, NSString *style, NSRect ancho
                                      NSInteger selectedIndex, NSView *presentingView, NSDictionary *extra, BOOL *outDidPresent) {
     if (outDidPresent) *outDidPresent = NO;
     if (![menu isKindOfClass:NSMenu.class]) return NO;
-    if (!menu || tlInLionessMenu > 0) return NO;
-    if (IsStatusItemPresentation(menu, presentingView)) return NO;
-    if (!LionessMenuServerIsReachable()) return NO;
-
+    if (tlInLionessMenu > 0) return NO;
+    BOOL statusItem = IsStatusItemPresentation(menu, presentingView);
+    if (statusItem && presentingView.window) {
+        style = @"menubar";
+        anchorScreenRect = [presentingView.window convertRectToScreen:[presentingView convertRect:presentingView.bounds toView:nil]];
+    }
+    SEL getContext = sel_registerName("_isContextualMenu");
+    SEL setContext = sel_registerName("_setIsContextualMenu:");
+    BOOL contextual = [style isEqualToString:@"context"] && [menu respondsToSelector:getContext] && [menu respondsToSelector:setContext];
+    BOOL previousContext = contextual ? ((BOOL (*)(id, SEL))objc_msgSend)(menu, getContext) : NO;
+    NSDictionary *completedReply;
+    NSMutableDictionary<NSNumber *, NSMenuItem *> *itemMap;
+    NSMutableDictionary<NSNumber *, NSMenu *> *ownerMap;
     tlInLionessMenu++;
-    NSInteger nextId = 1;
-    NSMutableDictionary<NSNumber *, NSMenuItem *> *itemMap = [NSMutableDictionary dictionary];
-    NSMutableDictionary<NSNumber *, NSMenu *> *ownerMap = [NSMutableDictionary dictionary];
-    NSArray<NSDictionary *> *items = SerializeMenuItems(menu, 0, &nextId, itemMap, ownerMap);
+    @try {
+        if (contextual) ((void (*)(id, SEL, BOOL))objc_msgSend)(menu, setContext, YES);
+        NSInteger nextId = 1;
+        itemMap = [NSMutableDictionary dictionary];
+        ownerMap = [NSMutableDictionary dictionary];
+        NSArray<NSDictionary *> *items = SerializeMenuItems(menu, 0, &nextId, itemMap, ownerMap);
 
-    if (items.count == 0) {
-        tlInLionessMenu--;
-        return NO;
-    }
-
-    NSMutableDictionary *req = [NSMutableDictionary dictionary];
-    req[@"style"] = style ?: @"context";
-    req[@"anchorX"] = @(anchorScreenRect.origin.x);
-    req[@"anchorY"] = @(anchorScreenRect.origin.y);
-    req[@"anchorW"] = @(anchorScreenRect.size.width);
-    req[@"anchorH"] = @(anchorScreenRect.size.height);
-    req[@"preferredEdge"] = @((NSInteger)preferredEdge);
-    // selectedIndex is AppKit's index; the serialized list leaves out hidden and alternate items.
-    if (selectedIndex >= 0 && selectedIndex < menu.numberOfItems) {
-        NSMenuItem *selItem = [menu itemAtIndex:selectedIndex];
-        for (NSUInteger i = 0; i < items.count; i++) {
-            if (itemMap[items[i][@"id"]] == selItem) { req[@"selectedIndex"] = @(i); break; }
+        if (items.count == 0) {
+            return NO;
         }
-    }
-    if (extra) [req addEntriesFromDictionary:extra];
-    req[@"items"] = items;
 
-    NSDictionary *reply = LionessMenuPresent(req);
-    if (!reply) {
+        NSMutableDictionary *req = [NSMutableDictionary dictionary];
+        req[@"style"] = gIsDockMenuHost ? @"dock" : (style ?: @"context");
+        if (gIsDockMenuHost) {
+            NSString *orientation = [NSUserDefaults.standardUserDefaults persistentDomainForName:@"com.apple.dock"][@"orientation"];
+            if ([orientation isEqualToString:@"left"])
+                preferredEdge = NSRectEdgeMaxX;
+            else if ([orientation isEqualToString:@"right"])
+                preferredEdge = NSRectEdgeMinX;
+            else
+                preferredEdge = NSRectEdgeMaxY;
+        }
+        if (statusItem) req[@"statusExtra"] = @YES;
+        copyMenuPadding(menu, req);
+        req[@"anchorX"] = @(anchorScreenRect.origin.x);
+        req[@"anchorY"] = @(anchorScreenRect.origin.y);
+        req[@"anchorW"] = @(anchorScreenRect.size.width);
+        req[@"anchorH"] = @(anchorScreenRect.size.height);
+        req[@"preferredEdge"] = @((NSInteger)preferredEdge);
+        // selectedIndex is AppKit's index; the serialized list leaves out hidden and alternate items.
+        if (selectedIndex >= 0 && selectedIndex < menu.numberOfItems) {
+            NSMenuItem *selItem = [menu itemAtIndex:selectedIndex];
+            for (NSUInteger i = 0; i < items.count; i++) {
+                if (itemMap[items[i][@"id"]] == selItem) {
+                    req[@"selectedIndex"] = @(i);
+                    break;
+                }
+            }
+        }
+        if (extra) [req addEntriesFromDictionary:extra];
+        req[@"items"] = items;
+
+        NSDictionary *reply = PresentSerializedMLMenu(req, &nextId, itemMap, ownerMap);
+        if (!reply) {
+            return NO;
+        }
+
+        if (outDidPresent) *outDidPresent = YES;
+        completedReply = reply;
+    } @finally {
+        if (contextual) ((void (*)(id, SEL, BOOL))objc_msgSend)(menu, setContext, previousContext);
         tlInLionessMenu--;
-        return NO;
     }
-
-    if (outDidPresent) *outDidPresent = YES;
-    BOOL selected = DispatchMenuReply(menu, presentingView, reply, itemMap, ownerMap);
-    tlInLionessMenu--;
-    return selected;
+    return DispatchMenuReply(menu, presentingView, completedReply, itemMap, ownerMap);
 }
 
 // ---------------------------------------------------------------------------
 // 1. NSMenu public & private popup hooks (including DockHelper!)
 // ---------------------------------------------------------------------------
 
+static BOOL PresentContextMenu(NSMenu *menu, NSEvent *event, NSView *view) {
+    NSPoint location = NSEvent.mouseLocation;
+    if (event.window) location = [event.window convertRectToScreen:NSMakeRect(event.locationInWindow.x, event.locationInWindow.y, 1, 1)].origin;
+
+    BOOL presented = NO;
+    PresentViaLionessMenud(menu, @"context", NSMakeRect(location.x, location.y, 1, 1), NSRectEdgeMinY, -1, view, &presented);
+    return presented;
+}
+
+static void CompleteMenuPresentation(id completion) {
+    if (completion) ((void (^)(void))completion)();
+}
+
 static void (*origPopUpContextMenu3)(id, SEL, NSMenu *, NSEvent *, NSView *) = NULL;
 static void Hook_NSMenu_popUpContextMenu3(id self, SEL _cmd, NSMenu *menu, NSEvent *event, NSView *view) {
-    NSPoint loc = NSEvent.mouseLocation;
-    if (event && event.window) {
-        NSRect sr = [event.window convertRectToScreen:NSMakeRect(event.locationInWindow.x, event.locationInWindow.y, 1, 1)];
-        loc = sr.origin;
-    }
-    BOOL presented = NO;
-    PresentViaLionessMenud(menu, @"context", NSMakeRect(loc.x, loc.y, 1, 1), NSRectEdgeMinY, -1, view, &presented);
+    BOOL presented = PresentContextMenu(menu, event, view);
     if (!presented && origPopUpContextMenu3) {
         origPopUpContextMenu3(self, _cmd, menu, event, view);
     }
@@ -666,13 +772,7 @@ static void Hook_NSMenu_popUpContextMenu3(id self, SEL _cmd, NSMenu *menu, NSEve
 
 static void (*origPopUpContextMenu4)(id, SEL, NSMenu *, NSEvent *, NSView *, NSFont *) = NULL;
 static void Hook_NSMenu_popUpContextMenu4(id self, SEL _cmd, NSMenu *menu, NSEvent *event, NSView *view, NSFont *font) {
-    NSPoint loc = NSEvent.mouseLocation;
-    if (event && event.window) {
-        NSRect sr = [event.window convertRectToScreen:NSMakeRect(event.locationInWindow.x, event.locationInWindow.y, 1, 1)];
-        loc = sr.origin;
-    }
-    BOOL presented = NO;
-    PresentViaLionessMenud(menu, @"context", NSMakeRect(loc.x, loc.y, 1, 1), NSRectEdgeMinY, -1, view, &presented);
+    BOOL presented = PresentContextMenu(menu, event, view);
     if (!presented && origPopUpContextMenu4) {
         origPopUpContextMenu4(self, _cmd, menu, event, view, font);
     }
@@ -684,7 +784,7 @@ static BOOL Hook_NSMenu_popUpPositioning(NSMenu *self, SEL _cmd, NSMenuItem *ite
         return origPopUpPositioning ? origPopUpPositioning(self, _cmd, item, location, view) : NO;
     NSRect anchor = ScreenRectForPointInView(location, view);
     NSInteger selIdx = item ? [self indexOfItem:item] : -1;
-    NSString *style = gIsDockHelper ? @"dock" : (item ? @"popup" : @"context");
+    NSString *style = item ? @"popup" : @"context";
     BOOL presented = NO;
     BOOL picked = PresentViaLionessMenud(self, style, anchor, NSRectEdgeMaxY, selIdx, view, &presented);
     if (presented) return picked;
@@ -697,32 +797,44 @@ static BOOL Hook_NSMenu_popUpRelativeToRect(NSMenu *self, SEL _cmd, NSRect rect,
     if (![(id)self isKindOfClass:NSMenu.class])
         return origPopUpRelativeToRect ? origPopUpRelativeToRect(self, _cmd, rect, view, edge) : NO;
     NSRect anchor = ScreenRectForRectInView(rect, view);
-    NSString *style = gIsDockHelper ? @"dock" : @"context";
     BOOL presented = NO;
-    BOOL picked = PresentViaLionessMenud(self, style, anchor, edge, -1, view, &presented);
+    BOOL picked = PresentViaLionessMenud(self, @"context", anchor, edge, -1, view, &presented);
     if (presented) return picked;
     return origPopUpRelativeToRect ? origPopUpRelativeToRect(self, _cmd, rect, view, edge) : NO;
+}
+
+static BOOL (*originalDockPopup)(NSMenu *, SEL, NSRect, NSView *, NSRectEdge, NSUInteger, id);
+
+static BOOL dockPopup(NSMenu *menu, SEL selector, NSRect rect, NSView *view, NSRectEdge edge, NSUInteger flags, id options) {
+    NSRect anchor = ScreenRectForRectInView(rect, view);
+    BOOL presented = NO;
+    BOOL picked = PresentViaLionessMenud(menu, @"dock", anchor, edge, -1, view, &presented);
+    if (presented) return picked;
+    return originalDockPopup(menu, selector, rect, view, edge, flags, options);
 }
 
 // ---------------------------------------------------------------------------
 // 2. NSCocoaMenuImpl & NSContextMenuImpl hooks (macOS 27 async / SwiftUI / NSPopUpButton)
 // ---------------------------------------------------------------------------
 
+static void (*origCocoaContext)(id, SEL, NSMenu *, id, NSEvent *, NSView *, NSFont *, BOOL, id);
+static void HookCocoaContext(id self, SEL cmd, NSMenu *menu, id context, NSEvent *event, NSView *view, NSFont *font, BOOL async, id completion) {
+    NSPoint loc = event.window ? [event.window convertPointToScreen:event.locationInWindow] : NSEvent.mouseLocation;
+    BOOL presented = NO;
+    PresentViaLionessMenud(menu, @"context", NSMakeRect(loc.x, loc.y, 1, 1), NSMinYEdge, -1, view, &presented);
+    if (presented) {
+        CompleteMenuPresentation(completion);
+    } else if (origCocoaContext) {
+        origCocoaContext(self, cmd, menu, context, event, view, font, async, completion);
+    }
+}
+
 static void (*origCocoaPopUpCtxEvent)(id, SEL, NSMenu *, NSEvent *, NSView *, NSFont *, BOOL, id) = NULL;
 static void Hook_NSCocoaMenuImpl_popUpCtxEvent(id self, SEL _cmd, NSMenu *menu, NSEvent *event,
                                                NSView *view, NSFont *font, BOOL async, id completionBlock) {
-    NSPoint loc = NSEvent.mouseLocation;
-    if (event && event.window) {
-        NSRect sr = [event.window convertRectToScreen:NSMakeRect(event.locationInWindow.x, event.locationInWindow.y, 1, 1)];
-        loc = sr.origin;
-    }
-    BOOL presented = NO;
-    PresentViaLionessMenud(menu, @"context", NSMakeRect(loc.x, loc.y, 1, 1), NSRectEdgeMinY, -1, view, &presented);
+    BOOL presented = PresentContextMenu(menu, event, view);
     if (presented) {
-        if (completionBlock) {
-            void (^cb)(void) = (void (^)(void))completionBlock;
-            cb();
-        }
+        CompleteMenuPresentation(completionBlock);
         return;
     }
     if (origCocoaPopUpCtxEvent) {
@@ -737,10 +849,7 @@ static void Hook_NSCocoaMenuImpl_popUpCtxObj(id self, SEL _cmd, NSMenu *menu, id
     BOOL presented = NO;
     PresentViaLionessMenud(menu, @"context", NSMakeRect(loc.x, loc.y, 1, 1), NSRectEdgeMinY, -1, view, &presented);
     if (presented) {
-        if (completionBlock) {
-            void (^cb)(void) = (void (^)(void))completionBlock;
-            cb();
-        }
+        CompleteMenuPresentation(completionBlock);
         return;
     }
     if (origCocoaPopUpCtxObj) {
@@ -754,14 +863,11 @@ static BOOL Hook_NSCocoaMenuImpl_popUpPos(id self, SEL _cmd, NSMenuItem *item, N
     NSMenu *menu = [self respondsToSelector:@selector(menu)] ? ((NSMenu *(*)(id, SEL))objc_msgSend)(self, @selector(menu)) : item.menu;
     NSRect anchor = ScreenRectForPointInView(loc, view);
     NSInteger selIdx = item ? [menu indexOfItem:item] : ((idx != NSNotFound) ? (NSInteger)idx : -1);
-    NSString *style = gIsDockHelper ? @"dock" : ((selIdx >= 0) ? @"popup" : @"context");
+    NSString *style = selIdx >= 0 ? @"popup" : @"context";
     BOOL presented = NO;
     BOOL picked = PresentViaLionessMenud(menu, style, anchor, NSRectEdgeMaxY, selIdx, view, &presented);
     if (presented) {
-        if (completionBlock) {
-            void (^cb)(void) = (void (^)(void))completionBlock;
-            cb();
-        }
+        CompleteMenuPresentation(completionBlock);
         return picked;
     }
     return origCocoaPopUpPos
@@ -810,14 +916,11 @@ static void Hook_NSCocoaMenuImpl_popUpFull(id self, SEL _cmd, NSMenu *menu, NSPo
             selIdx = prov();
         } @catch (NSException *ex) { (void)ex; }
     }
-    NSString *style = gIsDockHelper ? @"dock" : ((selIdx >= 0 || [view isKindOfClass:NSPopUpButton.class]) ? @"popup" : @"context");
+    NSString *style = (selIdx >= 0 || [view isKindOfClass:NSPopUpButton.class]) ? @"popup" : @"context";
     BOOL presented = NO;
     PresentViaLionessMenud(menu, style, anchor, NSRectEdgeMaxY, selIdx, view, &presented);
     if (presented) {
-        if (completionBlock) {
-            void (^cb)(void) = (void (^)(void))completionBlock;
-            cb();
-        }
+        CompleteMenuPresentation(completionBlock);
         return;
     }
     if (origCocoaPopUpFull) {
@@ -832,10 +935,7 @@ static void Hook_NSContextMenuImpl_presentPopup(id self, SEL _cmd, NSMenu *menu,
     BOOL presented = NO;
     PresentViaLionessMenud(menu, @"context", NSMakeRect(loc.x, loc.y, 1, 1), NSRectEdgeMinY, -1, view, &presented);
     if (presented) {
-        if (completionBlock) {
-            void (^cb)(void) = (void (^)(void))completionBlock;
-            cb();
-        }
+        CompleteMenuPresentation(completionBlock);
         return;
     }
     if (origContextPresentPopup) {
@@ -873,7 +973,8 @@ static BOOL MenuBarTitleFrame(id impl, NSInteger idx, NSScreen *screen, NSRect *
 
 // Index -1 is the Apple menu: it isn't in the app's main menu, and has no frame of its own.
 // It sits in the 44pt before the first title (6pt to 50pt with Finder in front).
-static const CGFloat kAppleTitleWidth = 44.0;
+static constexpr CGFloat kAppleTitleFallbackWidth = 44.0;
+static constexpr CGFloat kMenuBarLeadingInset = 10.0;
 
 static NSMenu *MenuBarSubmenu(NSMenu *barMenu, NSInteger idx) {
     if (idx == -1) {
@@ -898,12 +999,14 @@ static NSRect MenuBarItemScreenFrame(id impl, NSInteger idx) {
     NSScreen *scr = MenuBarScreen();
     NSRect r;
     if (idx == -1 && MenuBarTitleFrame(impl, 0, scr, &r)) {
-        return NSMakeRect(MAX(NSMinX(scr.frame), NSMinX(r) - kAppleTitleWidth), NSMinY(r), kAppleTitleWidth, NSHeight(r));
+        CGFloat firstTitleX = NSMinX(r);
+        CGFloat left = MAX(NSMinX(scr.frame) + kMenuBarLeadingInset, firstTitleX - kAppleTitleFallbackWidth);
+        if (firstTitleX > left) return NSMakeRect(left, NSMinY(r), firstTitleX - left, NSHeight(r));
     }
     if (MenuBarTitleFrame(impl, idx, scr, &r)) return r;
     NSPoint m = NSEvent.mouseLocation;
     CGFloat h = NSMaxY(scr.frame) - NSMaxY(scr.visibleFrame);
-    if (h < 20.0 || h > 40.0) h = 24.0;
+    if (h < 18.0 || h > 40.0) h = 22.0;
     return NSMakeRect(m.x - 10.0, NSMaxY(scr.frame) - h, 20.0, h);
 }
 
@@ -956,7 +1059,6 @@ static void HighlightMenuBarItem(id impl, NSInteger idx, BOOL unhighlightFirst) 
 
 static BOOL PresentMenuBarDropdown(id impl, NSInteger startIdx) {
     if (tlInLionessMenu > 0) return NO;
-    if (!LionessMenuServerIsReachable()) return NO;
     if (![impl respondsToSelector:@selector(menu)]) return NO;
 
     NSMenu *barMenu = ((NSMenu *(*)(id, SEL))objc_msgSend)(impl, @selector(menu));
@@ -982,6 +1084,7 @@ static BOOL PresentMenuBarDropdown(id impl, NSInteger startIdx) {
 
         NSMutableDictionary *req = [NSMutableDictionary dictionary];
         req[@"style"] = @"menubar";
+        copyMenuPadding(sub, req);
         req[@"anchorX"] = @(titleFrame.origin.x);
         req[@"anchorY"] = @(titleFrame.origin.y);
         req[@"anchorW"] = @(titleFrame.size.width);
@@ -990,7 +1093,7 @@ static BOOL PresentMenuBarDropdown(id impl, NSInteger startIdx) {
         if (barTitles.count > 0) req[@"menuBarTitles"] = barTitles;
         req[@"items"] = items;
 
-        NSDictionary *reply = LionessMenuPresent(req);
+        NSDictionary *reply = PresentSerializedMLMenu(req, &nextId, itemMap, ownerMap);
         if (!reply) {
             tlInLionessMenu--;
             return presentedAny;
@@ -1025,6 +1128,13 @@ static BOOL PresentMenuBarDropdown(id impl, NSInteger startIdx) {
     return presentedAny;
 }
 
+static BOOL (*originalOpenMenu)(id, SEL, NSInteger);
+
+static BOOL openMenu(id self, SEL selector, NSInteger options) {
+    if (tlInLionessMenu > 0) return NO;
+    return originalOpenMenu(self, selector, options);
+}
+
 static void (*origRemotePrepareSubmenu)(id, SEL, NSInteger, NSInteger) = NULL;
 static void Hook_NSRemoteMenuImpl_prepareToOpenSubmenu(id self, SEL _cmd, NSInteger idx, NSInteger opts) {
     Class barCls = objc_getClass("NSRemoteMenuBarImpl");
@@ -1046,13 +1156,7 @@ static void Hook_NSMenuBarImpl_prepareToOpenSubmenu(id self, SEL _cmd, NSInteger
 
 static BOOL ProcessIsExcluded(const char *prog) {
     if (!prog) return YES;
-    static const char *const kSkip[] = {
-        "lionessmenud", "LionessSpotlight", "appkitd", "WindowServer",
-        "skylightaugmentord", "ControlCenter", "NotificationCenter",
-        "SystemUIServer", "TextInputMenuAgent", "WiFiAgent", "WeatherMenu",
-        "AirPlayUIAgent", "loginwindow",
-        NULL
-    };
+    static const char *const kSkip[] = {"lionessmenud", "LionessSpotlight", "appkitd", "WindowServer", "skylightaugmentord", "loginwindow", NULL};
     for (int i = 0; kSkip[i]; i++) {
         if (strcmp(prog, kSkip[i]) == 0) return YES;
     }
@@ -1065,11 +1169,11 @@ static void LionessMenusInit(void) {
         const char *prog = getprogname();
         if (ProcessIsExcluded(prog)) return;
 
-        gIsDockHelper   = (strcmp(prog, "DockHelper") == 0);
-        gIsMenuBarAgent = (strcmp(prog, "MenuBarAgent") == 0);
+        gIsDockMenuHost = !strcmp(prog, "Dock") || !strcmp(prog, "DockHelper");
 
         // Spotlight / Siri AI interception (runs even before AppKit windows appear)
         if (strcmp(prog, "Siri AI") == 0 || strcmp(prog, "Spotlight") == 0) {
+            installCompactStatusItemPadding();
             InstallSpotlightHooks();
             // Also re-run shortly after launch in case Swift classes finish loading late
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
@@ -1104,9 +1208,17 @@ static void LionessMenusInit(void) {
         origPopUpRelativeToRect = (BOOL (*)(id, SEL, NSRect, NSView *, NSRectEdge))
             SwizzleInstance(nsMenuCls, NSSelectorFromString(@"_popUpMenuRelativeToRect:inView:preferredEdge:"), (IMP)Hook_NSMenu_popUpRelativeToRect);
 
+        if (gIsDockMenuHost) {
+            SEL popup = sel_registerName("_popUpMenuRelativeToRect:inView:preferredEdge:flags:options:");
+            originalDockPopup = (decltype(originalDockPopup))SwizzleInstance(nsMenuCls, popup, (IMP)dockPopup);
+        }
+
         // 2. NSCocoaMenuImpl & NSContextMenuImpl hooks (macOS 27 async / SwiftUI / NSPopUpButton)
         Class cocoaImplCls = objc_getClass("NSCocoaMenuImpl");
         if (cocoaImplCls) {
+            originalOpenMenu = (decltype(originalOpenMenu))SwizzleInstance(cocoaImplCls, sel_registerName("openWithOptions:"), (IMP)openMenu);
+            origCocoaContext = (decltype(origCocoaContext))SwizzleInstance(
+                cocoaImplCls, sel_registerName("_popUpContextMenu:context:event:forView:withFont:async:completionBlock:"), (IMP)HookCocoaContext);
             origCocoaPopUpCtxEvent = (void (*)(id, SEL, NSMenu *, NSEvent *, NSView *, NSFont *, BOOL, id))
                 SwizzleInstance(cocoaImplCls,
                                 NSSelectorFromString(@"_popUpContextMenu:withEvent:forView:withFont:async:completionBlock:"),
